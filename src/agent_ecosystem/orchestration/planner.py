@@ -44,6 +44,16 @@ specialist agents reachable over A2A. Rules:
    synthesis node. Do NOT assign agents; capability coverage is checked by code.
 5. Each description must be a self-contained instruction for the executing
    agent (include data handed over by dependencies' results).
+6. PLAN LEAN — every extra serial node costs minutes of real execution time:
+   - use the FEWEST subtasks that fully cover the goal (typically 2-4);
+   - only add depends_on when a subtask genuinely CONSUMES another's output;
+     anything that can start immediately must have no dependencies;
+   - skip stages the goal does not need (no separate clarify/design/review/
+     package/release nodes unless the goal explicitly demands those artifacts);
+   - one agent may own several subtasks; fold design decisions into the
+     implementation subtask's description instead of a separate design node;
+   - each description must tell the agent to pick sensible defaults for
+     non-critical details and record assumptions instead of asking.
 """
 
 

@@ -22,6 +22,13 @@ servers:
       - -m
       - agent_ecosystem.sandbox_mcp_server
 
+  artifacts:
+    transport: stdio
+    command: $HOME/projects/multi-agent-system/.venv/bin/python
+    args:
+      - -m
+      - agent_ecosystem.artifact_mcp_server
+
   free_search:
     transport: stdio
     command: $HOME/.local/bin/uvx
@@ -55,6 +62,11 @@ permissions:
     - free_search:search
     - free_search:research
     - free_search:fetch
+    - artifacts:save
+    - artifacts:list
+    - artifacts:read
+    - artifacts:info
+    - artifacts:check
 
   coding:
     - calculator:add
@@ -80,6 +92,12 @@ permissions:
     - sandbox:create
     - sandbox:run_python
     - sandbox:run_pytest
+    - artifacts:save
+    - artifacts:save_from_sandbox
+    - artifacts:list
+    - artifacts:read
+    - artifacts:info
+    - artifacts:check
 
   analysis:
     - calculator:add
@@ -87,3 +105,8 @@ permissions:
     - filesystem:get_file_info
     - filesystem:read_multiple_files
     - filesystem:read_file
+    - artifacts:save
+    - artifacts:list
+    - artifacts:read
+    - artifacts:info
+    - artifacts:check

@@ -1,0 +1,1 @@
+Build a small command-line word-frequency counter: write a sample text file and a Python script into your workspace, actually run the script in the Docker sandbox, verify the output is correct, and finish with short usage instructions plus the real execution evidence.

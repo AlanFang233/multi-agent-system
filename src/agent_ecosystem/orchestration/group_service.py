@@ -215,18 +215,21 @@ class GroupService:
                 conn.execute(
                     "INSERT OR REPLACE INTO group_agents(agent_id, group_id, role_name, "
                     "role_prompt, capabilities_json, port, pid) VALUES(?,?,?,?,?,?,?)",
-                    (agent.agent_id, group_id, agent.role_name, agent.role_prompt,
+                    (agent.agent_id, group_id, role_name, agent.role_prompt,
                      json.dumps(agent.capabilities), agent.port, 0),
                 )
                 conn.commit()
             log_dir = runtime / "logs"
             log_dir.mkdir(exist_ok=True)
+            # Per-agent identity so artifact manifests record the true producer.
+            agent_env = dict(env)
+            agent_env["MAS_AGENT_ID"] = agent.agent_id
             with open(log_dir / f"{role_name}.log", "ab") as log_file:
                 proc = subprocess.Popen(
                     [venv_python, "-m", "agent_ecosystem.a2a_server",
                      "--group-id", group_id, "--role-name", role_name,
                      "--port", str(agent.port), "--host", "127.0.0.1"],
-                    cwd=str(repo_root), env=env,
+                    cwd=str(repo_root), env=agent_env,
                     stdout=log_file, stderr=log_file,
                 )
             agent.pid = proc.pid

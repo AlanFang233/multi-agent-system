@@ -42,12 +42,15 @@ def _now() -> str:
 
 # ── API helpers ──────────────────────────────────────────────────────────────
 
-async def _api(method: str, path: str, body: dict | None = None) -> dict:
-    async with httpx.AsyncClient(timeout=30) as client:
+async def _api(method: str, path: str, body: dict | None = None,
+               timeout: float = 30) -> dict:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         if method == "GET":
             r = await client.get(f"{COORD}{path}")
         elif method == "POST":
             r = await client.post(f"{COORD}{path}", json=body or {})
+        elif method == "DELETE":
+            r = await client.delete(f"{COORD}{path}")
         else:
             raise ValueError(method)
         if r.status_code >= 400 and r.status_code != 409:
@@ -255,6 +258,244 @@ async def cmd_clarify(cid: str, answer: str):
     print(c("green", f"  Answered {cid}"))
 
 
+# ── lite demo: one-terminal team creation + task execution with live view ──
+
+def _read_text(value: str | None, file_value: str | None) -> str:
+    if file_value:
+        from pathlib import Path
+        return Path(file_value).read_text(encoding="utf-8").strip()
+    return (value or "").strip()
+
+
+async def _stdin_line(prompt: str) -> str:
+    import asyncio as _a
+    print(prompt, end="", flush=True)
+    loop = _a.get_running_loop()
+    line = await loop.run_in_executor(None, sys.stdin.readline)
+    return (line or "").strip()
+
+
+async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
+                   yes: bool = False, auto_approve: bool = False,
+                   stop_group: bool = False):
+    """Lite default path demo: plan team -> provision -> submit task -> live follow.
+
+    Shows everything the course flow requires in ONE terminal: dynamic agent
+    creation, role prompts, task assignment, per-agent tool calls (tailed from
+    the group runtime logs), HITL prompts (interactive by default), final
+    result and total wall time."""
+    import time
+    from pathlib import Path
+
+    t0 = time.monotonic()
+    def elapsed() -> str:
+        m, s = divmod(int(time.monotonic() - t0), 60)
+        return f"{m:02d}:{s:02d}"
+
+    print(c("bold", f"\n{'='*66}"))
+    print(c("bold", "  MULTI-AGENT LITE DEMO"))
+    print(c("dim", f"  coordinator={COORD}  started={_now()}"))
+    print(c("bold", f"{'='*66}"))
+
+    # ── Step 1: team ────────────────────────────────────────────────
+    if group_id is None:
+        print(c("bold", "\n[1/4] 理解任务并规划团队 (single LLM plan call)..."))
+        print(c("dim", f"  team prompt: {team_prompt[:160]}{'...' if len(team_prompt)>160 else ''}"))
+        plan = await _api("POST", "/groups/plan", {"prompt": team_prompt}, timeout=600)
+        if "error" in plan:
+            print(c("red", f"  Team planning failed: {plan['error']}"))
+            return
+        group_id = plan["group_id"]
+        spec = plan.get("spec", {})
+        print(c("green", f"  ✓ 团队方案: {spec.get('group_name','?')} — {len(spec.get('agents',[]))} 个 Agent  [{elapsed()}]"))
+        for a in spec.get("agents", []):
+            print(f"    {c('cyan','•')} {c('bold', a.get('agent_id','?'))} — {a.get('role_name','?')}")
+            print(f"      {c('dim','capabilities:')} {', '.join(a.get('capabilities', []))}")
+            print(f"      {c('dim','mcp tools:')}    {', '.join(a.get('mcp_tools', []))}")
+            print(f"      {c('dim','skills:')}       {', '.join(s.get('name','?') for s in a.get('skills', []))}")
+        if not yes:
+            answer = await _stdin_line(c("yellow", "\n  确认创建并启动这些 Agent? [Y/n] "))
+            if answer.lower() in {"n", "no"}:
+                print(c("red", "  已取消。"))
+                return
+        prov = await _api("POST", "/groups/provision",
+                          {"group_id": group_id, "confirmed": True}, timeout=180)
+        if "error" in prov:
+            print(c("red", f"  Provision failed: {prov['error']}"))
+            return
+        print(c("green", f"  ✓ Agent 已启动  [{elapsed()}]"))
+        for aid, url in sorted((prov.get("agents") or {}).items()):
+            print(f"    {c('cyan','▶')} {aid}  {url}")
+        runtime = Path(prov.get("runtime_directory", f"mcp_workspace/sandboxes/{group_id}"))
+    else:
+        info = await _api("GET", f"/groups/{group_id}")
+        if "error" in info:
+            print(c("red", f"  Unknown group: {info['error']}"))
+            return
+        print(c("green", f"\n[1/4] 复用已有 Group: {group_id} ({len(info.get('agents',[]))} agents)"))
+        runtime = Path(f"mcp_workspace/sandboxes/{group_id}")
+
+    # ── Step 2: submit task ─────────────────────────────────────────
+    print(c("bold", f"\n[2/4] 提交用户任务  [{elapsed()}]"))
+    print(f"  {c('dim','goal:')} {goal[:300]}{'...' if len(goal)>300 else ''}")
+    sub = await _api("POST", f"/groups/{group_id}/messages", {"goal": goal})
+    wf_id = sub.get("workflow_id", "")
+    if not wf_id:
+        print(c("red", f"  Submit failed: {sub}"))
+        return
+    print(c("green", f"  ✓ workflow_id = {wf_id}"))
+
+    # ── Step 3: live follow ─────────────────────────────────────────
+    print(c("bold", f"\n[3/4] 实时执行 (Ctrl-C 中止; 审批/澄清会在本终端交互)  [{elapsed()}]"))
+    log_dir = runtime / "logs"
+    log_pos: dict[str, int] = {}
+    seen_nodes: set[str] = set()
+    seen_events: set[int] = set()
+    hitl_seen: set[str] = set()
+    last_status = ""
+    import asyncio
+
+    def tail_logs():
+        if not log_dir.exists():
+            return
+        for f in sorted(log_dir.glob("*.log")):
+            try:
+                size = f.stat().st_size
+                pos = log_pos.get(f.name, 0)
+                if size < pos:
+                    pos = 0
+                if size == pos:
+                    continue
+                with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(pos)
+                    chunk = fh.read()
+                    log_pos[f.name] = fh.tell()
+                role = f.stem
+                for line in chunk.splitlines():
+                    if any(k in line for k in ("[工具调用]", "[LLM 工具请求]", "[工具已调用]",
+                                                "[HITL", "[重复调用拦截]", "[无进展熔断]",
+                                                "[Memory 任务完成]", "[ShortMemory", "[审批重放]",
+                                                "[A2A 动态委托]", "Traceback", "ERROR")):
+                        print(f"  {c('magenta', role[:14]):<14} {c('dim', line.strip()[:220])}")
+            except OSError:
+                pass
+
+    while True:
+        await asyncio.sleep(1.2)
+        tail_logs()
+        snap = await _api("GET", f"/workflows/{wf_id}")
+        if not snap:
+            continue
+        wf = snap.get("workflow", {})
+        status = wf.get("status", "unknown")
+        nodes = snap.get("nodes", [])
+        events = snap.get("events", [])
+
+        if status != last_status:
+            last_status = status
+            print(f"\n  {c('bold','═══')} Workflow {icon_status(status)} {c('bold', status.upper())} "
+                  f"{c('dim', _now())} {c('bold','═══')}")
+
+        for i, ev in enumerate(events):
+            if i in seen_events:
+                continue
+            seen_events.add(i)
+            et = ev.get("event_type", "")
+            md = ev.get("metadata") or ev.get("payload") or {}
+            if et == "node_created":
+                nid = md.get("node_id", "")
+                if nid not in seen_nodes:
+                    seen_nodes.add(nid)
+                    deps = md.get("depends_on", [])
+                    print(f"  {c('blue','+')} 节点 {c('bold', str(md.get('plan_key','?')))} → "
+                          f"{c('cyan', str(md.get('agent','?')).split(':')[-1])}"
+                          f"{c('dim', f'  deps={len(deps)}') if deps else c('green','  (可立即并行)')}")
+            elif et == "node_dispatched":
+                print(f"  {c('blue','→')} 分派 {md.get('plan_key','?')} ⇒ "
+                      f"{str(md.get('agent','?')).split(':')[-1]}  {c('dim', f'[{elapsed()}]')}")
+            elif et == "node_completed":
+                print(f"  {c('green','✓')} 完成 {str(md.get('node_id',''))[:12]}… "
+                      f"耗时 {md.get('duration_s','?')}s  工具事件 {md.get('tool_events','?')}  "
+                      f"证据 {md.get('evidence_refs','?')}  {c('dim', f'[{elapsed()}]')}")
+            elif et == "node_failed":
+                print(f"  {c('red','✗')} 节点失败: {str(md.get('error',''))[:180]}")
+            elif et == "node_retry_scheduled":
+                print(f"  {c('yellow','↻')} 节点重试 #{md.get('retry')}: {str(md.get('agent','')).split(':')[-1]}")
+            elif et == "plan_validated":
+                print(f"  {c('green','✓')} 规划完成: {md.get('subtasks')}  {c('dim', f'[{elapsed()}]')}")
+            elif et == "scheduler_aborted":
+                print(f"  {c('red','⛔')} 调度中止: {md.get('reason','')}")
+
+        # HITL: approvals (scoped to THIS workflow; old pending rows from other
+        # runs must never leak into this demo)
+        approvals = await _api("GET", f"/approvals?workflow_id={wf_id}&status=pending")
+        for a in (approvals if isinstance(approvals, list) else []):
+            aid = a.get("approval_id", "")
+            if aid in hitl_seen:
+                continue
+            hitl_seen.add(aid)
+            print(c("yellow", "\n  ⏳ 需要人工审批 (真实风险操作)"))
+            print(f"    Tool:    {c('cyan', a.get('tool_id','?'))}")
+            print(f"    Summary: {a.get('summary','')[:300]}")
+            if auto_approve:
+                await _api("POST", f"/approvals/{aid}/decide", {"decision": "approve", "decided_by": "demo-auto"})
+                print(c("dim", f"    → auto-approved (--auto-approve)  [{elapsed()}]"))
+            else:
+                choice = await _stdin_line(c("yellow", "    [a]批准 / [r]拒绝 > "))
+                decision = "reject" if choice.lower().startswith("r") else "approve"
+                await _api("POST", f"/approvals/{aid}/decide",
+                           {"decision": decision, "decided_by": "demo-human"})
+                print(c("green" if decision == "approve" else "red", f"    → {decision}"))
+        # HITL: clarifications (scoped to THIS workflow)
+        clarifs = await _api("GET", f"/clarifications?workflow_id={wf_id}")
+        for cl in (clarifs if isinstance(clarifs, list) else []):
+            cid = cl.get("clarification_id", "")
+            if cid in hitl_seen:
+                continue
+            hitl_seen.add(cid)
+            print(c("yellow", "\n  ❓ Agent 请求澄清 (真实用户问题)"))
+            print(f"    Q: {cl.get('question','?')}")
+            answer = await _stdin_line(c("yellow", "    输入回答 > "))
+            if answer:
+                await _api("POST", f"/clarifications/{cid}/answer", {"answer": answer})
+                print(c("green", "    → 已回答"))
+
+        if status in ("completed", "failed", "cancelled"):
+            break
+
+    # ── Step 4: result ──────────────────────────────────────────────
+    total = time.monotonic() - t0
+    print(c("bold", f"\n[4/4] 最终结果  [{elapsed()}]"))
+    snap = await _api("GET", f"/workflows/{wf_id}") or snap  # refresh metrics
+    metrics = (snap.get("workflow") or {}).get("metrics") or {}
+    print(f"  status={status}  nodes={metrics.get('total_nodes','?')} "
+          f"completed={metrics.get('completed_nodes','?')} a2a_calls={metrics.get('a2a_calls','?')} "
+          f"retries={metrics.get('retries','?')}")
+    if status == "completed":
+        r = await _api("GET", f"/workflows/{wf_id}/result")
+        final = r.get("final_result", "")
+        print(c("bold", "  ── Final Result ──"))
+        for line in final.split("\n"):
+            print(f"  {line}")
+        print(c("bold", "  ── End ──"))
+    else:
+        print(c("red", f"  error: {(snap.get('workflow') or {}).get('error','')[:400]}"))
+    ws = runtime / "workspace"
+    if ws.exists():
+        produced = [str(p.relative_to(ws)) for p in ws.rglob("*") if p.is_file()
+                    and "templates" not in p.parts]
+        print(c("bold", f"\n  产物文件 ({ws}):"))
+        for p in produced[:40]:
+            print(f"    {c('dim','·')} {p}")
+    print(c("bold", f"\n  总耗时: {total:.1f}s ({total/60:.1f} min)"))
+    if stop_group:
+        await _api("DELETE", f"/groups/{group_id}")
+        print(c("dim", f"  group {group_id} stopped"))
+    else:
+        print(c("dim", f"  group {group_id} 仍在运行（Task 2 可复用上下文）; 停止: "
+                       f"python -m agent_ecosystem.cli group-stop {group_id}"))
+
+
 async def _cmd_groups():
     groups = await _api("GET", "/groups")
     if not groups:
@@ -307,8 +548,22 @@ def main():
     group_stop = sub.add_parser("group-stop", help="Stop a group's agents")
     group_stop.add_argument("group_id")
 
+    demo_p = sub.add_parser(
+        "demo", help="Lite one-terminal flow: plan team -> provision -> task -> live follow")
+    demo_p.add_argument("--team", help="Team prompt (roles/count/responsibilities)")
+    demo_p.add_argument("--team-file", help="Read team prompt from file")
+    demo_p.add_argument("--task", help="User task (goal)")
+    demo_p.add_argument("--task-file", help="Read user task from file")
+    demo_p.add_argument("--group", help="Reuse an existing group instead of planning a team")
+    demo_p.add_argument("--yes", action="store_true", help="Skip the team confirmation prompt")
+    demo_p.add_argument("--auto-approve", action="store_true",
+                        help="Auto-approve HITL approvals (unattended runs; logged as demo-auto)")
+    demo_p.add_argument("--stop-group", action="store_true",
+                        help="Stop the group's agents when the workflow finishes")
+
     args = p.parse_args()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     if args.cmd == "run":
         loop.run_until_complete(cmd_run(args.goal, mock=not args.live, follow=args.follow))
@@ -338,6 +593,18 @@ def main():
         from agent_ecosystem.orchestration.group_service import GroupService
         GroupService().stop_agents(args.group_id)
         print(f"Group {args.group_id} deactivated")
+    elif args.cmd == "demo":
+        team_prompt = _read_text(args.team, args.team_file)
+        goal = _read_text(args.task, args.task_file)
+        if not args.group and not team_prompt:
+            p.error("demo needs --team/--team-file (or --group to reuse a team)")
+        if not goal:
+            p.error("demo needs --task/--task-file")
+        loop.run_until_complete(cmd_demo(
+            team_prompt=team_prompt, goal=goal, group_id=args.group,
+            yes=args.yes, auto_approve=args.auto_approve,
+            stop_group=args.stop_group,
+        ))
     else:
         p.print_help()
 

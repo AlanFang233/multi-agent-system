@@ -333,6 +333,14 @@ class DagScheduler:
             node.evidence_refs = list(outcome.evidence_refs)
             if outcome.evidence is not None:
                 node.metadata["evidence"] = outcome.evidence
+                # Final Fix: honest termination flags travel with the node so
+                # synthesis and the deliverable check can see them.
+                if outcome.evidence.get("budget_exhausted"):
+                    node.metadata["budget_exhausted"] = True
+                if outcome.evidence.get("budget_extended"):
+                    node.metadata["budget_extended"] = True
+                if outcome.evidence.get("no_progress_stop"):
+                    node.metadata["no_progress_stop"] = True
             self.store.save_node(node)
             self._emit("node_completed", {
                 "workflow_id": workflow.workflow_id, "node_id": node.node_id,

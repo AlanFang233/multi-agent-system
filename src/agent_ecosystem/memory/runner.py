@@ -124,6 +124,7 @@ def _load_settings(path: str | Path | None) -> dict:
 async def run_tool_loop_with_memory(
     *, role: str, prompt: str, registry: Any, client: Any, model: str,
     force_tool: str | None = None, max_rounds: int = 12,
+    extension_rounds: int = 0,
     task_id: str | None = None, parent_task_id: str | None = None,
     approval_id: str | None = None,
     engine: Any = None,
@@ -203,95 +204,162 @@ async def run_tool_loop_with_memory(
             + str(clarification_answer)[:2000]})
         print(f"[Clarification 回注] {role} task={task_id}",file=sys.stderr,flush=True)
 
+    # Lite-execution state: argument-bound pre-authorization policy and the
+    # duplicate-call guard (both task-scoped, never shared across tasks).
+    # The guard applies to workflow-node executions only (task_id "wf:node:n");
+    # standalone CLI/legacy runs keep the original always-execute semantics.
+    wf_node_mode = bool(task_id and ":" in task_id)
+    extension_rounds = max(0, min(int(extension_rounds or 0), 8))
+    from agent_ecosystem.orchestration.tool_policy import ToolPolicy
+    policy = ToolPolicy.from_registry_config(
+        os.environ.get("MAS_MCP_REGISTRY", "config/mcp_registry.yaml"))
+    dup_counts: dict[str, int] = {}
+    result_cache: dict[str, str] = {}
+
     async def _exec_one_tool(call_id:str, fn_name:str, raw_args:str, *, replay:bool=False):
-        """Execute ONE tool call: allowlist -> approval gate -> MCP call -> append
-        result -> per-call checkpoint. Shared by the live loop and the replay path
-        so a resumed node re-executes the EXACT approved arguments (digest binding
-        holds even for non-deterministic LLMs) instead of re-asking the model."""
+        """Execute ONE tool call: allowlist -> policy/approval gate -> duplicate
+        guard -> MCP call -> append result -> per-call checkpoint. Shared by the
+        live loop and the replay path so a resumed node re-executes the EXACT
+        approved arguments (digest binding holds even for non-deterministic
+        LLMs) instead of re-asking the model.
+
+        Returns {"executed", "is_error", "duplicate_blocked"} for the
+        no-progress guard; the replay path ignores it."""
         tool_id=fn_to_id.get(fn_name)
         arguments={}
         is_error=False
+        outcome={"executed":False,"is_error":False,"duplicate_blocked":False}
+        dup_key=""
+        repeat=0
         try:
             if not tool_id:
                 raise PermissionError("Function not in this agent's tool allowlist")
             arguments=json.loads(raw_args)
             if not isinstance(arguments,dict):
                 raise ValueError("Tool arguments must be a JSON object")
-            # Phase 3: high-risk tool approval gate (workflow-node mode only)
+            # Lite execution: identical repeated calls are served from this
+            # task's result cache instead of burning rounds (Mid_Test baseline:
+            # the dev agent rewrote the same files 3x, each behind an approval).
+            # Workflow-node mode only; standalone runs keep legacy semantics.
+            if wf_node_mode and not replay:
+                from agent_ecosystem.orchestration.tool_policy import _digest
+                dup_key=f"{tool_id}|{_digest(arguments)}"
+                repeat=dup_counts.get(dup_key,0)+1
+            # Sandbox runs and delegations may legitimately repeat once (state
+            # changed via other calls); everything else is deterministic given
+            # identical arguments.
+            repeatable=tool_id.startswith("sandbox:") or tool_id.startswith("a2a:")
+            blocked=bool(dup_key) and ((repeat>=3) or (repeat>=2 and not repeatable))
+            if blocked and dup_key in result_cache:
+                dup_counts[dup_key]=repeat
+                outcome["duplicate_blocked"]=True
+                try:
+                    cached=json.loads(result_cache[dup_key])
+                except ValueError:
+                    cached=result_cache[dup_key][:2000]
+                feedback=dumps({
+                    "duplicate_call_blocked":True,"repeat_count":repeat,
+                    "note":"完全相同的工具调用此前已成功执行过；为避免空转不再重复执行，"
+                           "下面是缓存的原结果。若上次结果有错误，请针对具体错误修改参数后再试；"
+                           "若结果已足够，请直接基于它继续任务。",
+                    "cached_result":cached,
+                })
+                messages.append({"role":"tool","tool_call_id":call_id,"content":feedback})
+                db.event(role,task_id,"duplicate_tool_blocked",
+                         {"tool_id":tool_id,"repeat":repeat})
+                print(f"[重复调用拦截] {role} -> {tool_id} 第{repeat}次相同请求，返回缓存",
+                      file=sys.stderr,flush=True)
+                db.checkpoint(role,task_id,messages,summary,executed)
+                return outcome
+            # Lite execution: mutating tools inside the group's isolated
+            # workspace/sandbox are PRE-AUTHORIZED by argument-bound policy
+            # (audit row written); anything else keeps the Phase 3 HITL flow.
             if task_id and ":" in (task_id or "") and tool_id:
                 from agent_ecosystem.orchestration.tool_policy import (
-                    create_approval, is_high_risk,
+                    HIGH_RISK_TOOLS, create_approval, log_auto_approval,
                 )
                 from agent_ecosystem.orchestration.suspension import WorkflowSuspension
-                if is_high_risk(tool_id):
+                if tool_id in HIGH_RISK_TOOLS:
                     parts = task_id.split(":")
                     wf_id = parts[0]
                     node_id = parts[1] if len(parts) >= 2 else ""
                     db_path = conf.get("orchestration_database", "data/orchestration.sqlite")
-                    from agent_ecosystem.orchestration.tool_policy import (
-                        check_and_consume_approval, find_reusable_approval,
-                    )
-                    token = approval_id  # Phase 3: injected via A2A x-workflow metadata
-                    status = None
-                    if token:
-                        status = check_and_consume_approval(
-                            db_path, approval_id=token, tool_id=tool_id,
-                            arguments=arguments, workflow_id=wf_id,
-                            node_id=node_id, agent_id=role,
+                    decision, reason = policy.classify(tool_id, arguments)
+                    if decision == "auto":
+                        if not replay:
+                            log_auto_approval(
+                                db_path, workflow_id=wf_id, node_id=node_id,
+                                agent_id=role, tool_id=tool_id,
+                                arguments=arguments, reason=reason,
+                            )
+                    else:
+                        from agent_ecosystem.orchestration.tool_policy import (
+                            check_and_consume_approval, find_reusable_approval,
                         )
-                    if status == "rejected":
-                        # Human explicitly said NO: never execute, never re-ask.
-                        raise PermissionError(f"Approval rejected for {tool_id}")
-                    if status != "approved":
-                        # No usable token ('mismatch' means the model regenerated
-                        # different arguments than were approved — fail closed and
-                        # ask again), or the token was already consumed by an
-                        # earlier tool in this dispatch. Reuse a matching
-                        # unconsumed approval when one exists so decisions are
-                        # never silently dropped; otherwise create one.
-                        found = find_reusable_approval(
-                            db_path, workflow_id=wf_id, node_id=node_id,
-                            agent_id=role, tool_id=tool_id, arguments=arguments,
-                        )
-                        if found and found[1] == "approved":
+                        token = approval_id  # Phase 3: injected via A2A x-workflow metadata
+                        status = None
+                        if token:
                             status = check_and_consume_approval(
-                                db_path, approval_id=found[0], tool_id=tool_id,
+                                db_path, approval_id=token, tool_id=tool_id,
                                 arguments=arguments, workflow_id=wf_id,
                                 node_id=node_id, agent_id=role,
                             )
-                            if status != "approved":
-                                found = None  # lost the race; ask fresh
+                        if status == "rejected":
+                            # Human explicitly said NO: never execute, never re-ask.
+                            raise PermissionError(f"Approval rejected for {tool_id}")
                         if status != "approved":
-                            aid = found[0] if found else create_approval(
+                            # No usable token ('mismatch' means the model regenerated
+                            # different arguments than were approved — fail closed and
+                            # ask again), or the token was already consumed by an
+                            # earlier tool in this dispatch. Reuse a matching
+                            # unconsumed approval when one exists so decisions are
+                            # never silently dropped; otherwise create one.
+                            found = find_reusable_approval(
                                 db_path, workflow_id=wf_id, node_id=node_id,
                                 agent_id=role, tool_id=tool_id, arguments=arguments,
                             )
-                            # Persist the interrupted batch (assistant tool_calls +
-                            # results appended so far) so the resume path replays
-                            # the approved call verbatim.
-                            db.checkpoint(role,task_id,messages,summary,executed)
-                            raise WorkflowSuspension(
-                                "approval", reason=f"approval required for {tool_id}",
-                                details={"approval_id": aid, "tool_id": tool_id,
-                                         "workflow_id": wf_id, "node_id": node_id,
-                                         "agent_id": role},
-                            )
+                            if found and found[1] == "approved":
+                                status = check_and_consume_approval(
+                                    db_path, approval_id=found[0], tool_id=tool_id,
+                                    arguments=arguments, workflow_id=wf_id,
+                                    node_id=node_id, agent_id=role,
+                                )
+                                if status != "approved":
+                                    found = None  # lost the race; ask fresh
+                            if status != "approved":
+                                aid = found[0] if found else create_approval(
+                                    db_path, workflow_id=wf_id, node_id=node_id,
+                                    agent_id=role, tool_id=tool_id, arguments=arguments,
+                                )
+                                # Persist the interrupted batch (assistant tool_calls +
+                                # results appended so far) so the resume path replays
+                                # the approved call verbatim.
+                                db.checkpoint(role,task_id,messages,summary,executed)
+                                raise WorkflowSuspension(
+                                    "approval",
+                                    reason=f"approval required for {tool_id}: {reason}",
+                                    details={"approval_id": aid, "tool_id": tool_id,
+                                             "workflow_id": wf_id, "node_id": node_id,
+                                             "agent_id": role},
+                                )
             result=await asyncio.wait_for(
                 overlay.call(agent_id=role,tool_id=tool_id,arguments=arguments),
                 timeout=240 if tool_id=="a2a:delegate_task" else 60)
             is_error=bool(result.get("is_error",False))
             body=_full_result(result)
             executed.append(tool_id)
+            outcome["executed"]=True
         except Exception as exc:
             # A suspension is a clean pause, not a tool error: it must
             # reach the outer handler, which re-raises it to the A2A
-            # server so the task goes INPUT_REQUIRED instead of the
-            # loop burning rounds and faking a final answer.
+            # server so the task goes INPUT_REQUIRED instead of
+            # the loop burning rounds and faking a final answer.
             from agent_ecosystem.orchestration.suspension import WorkflowSuspension
             if isinstance(exc, WorkflowSuspension):
                 raise
             is_error=True
             body=dumps({"is_error":True,"error":f"{type(exc).__name__}: {exc}"})
+        outcome["is_error"]=is_error
         # Save original tool result (up to 1MB) before inserting a brief preview.
         if tool_id==MemoryToolRegistry.ID:
             feedback=body[:max_tool_preview_chars]
@@ -301,6 +369,12 @@ async def run_tool_loop_with_memory(
             # don't silently truncate the SKILL.md at the generic preview limit.
             preview_limit=max(12000,max_tool_preview_chars) if tool_id=="skills:load" else max_tool_preview_chars
             feedback=_tool_preview(body,ref,truncated,preview_limit)
+        if dup_key and not replay:
+            if outcome["executed"] and not is_error:
+                dup_counts[dup_key]=repeat
+                result_cache[dup_key]=body
+            else:
+                dup_counts[dup_key]=repeat
         messages.append({"role":"tool","tool_call_id":call_id,"content":feedback})
         db.event(role,task_id,"tool_result",{
             "tool_id":tool_id or "UNKNOWN","arguments_key":dumps(arguments)[:600],
@@ -310,6 +384,7 @@ async def run_tool_loop_with_memory(
         # Checkpoint after EVERY call so an interrupted batch resumes by
         # replaying only the missing calls, never re-executing completed ones.
         db.checkpoint(role,task_id,messages,summary,executed)
+        return outcome
 
     try:
         # Approval/crash replay: a checkpoint ending in an assistant batch with
@@ -338,7 +413,31 @@ async def run_tool_loop_with_memory(
                     fn = tc.get("function") or {}
                     await _exec_one_tool(tc.get("id"), fn.get("name", ""),
                                          fn.get("arguments", "{}"), replay=True)
-        for round_index in range(max_rounds):
+        no_progress_rounds = 0
+        rounds_left = max_rounds
+        round_index = 0
+        extended = False
+        last_progressed = False
+        while True:
+            # Bounded extension (Final Fix P0): a node that used its whole
+            # budget while still making real progress gets ONE extra chunk of
+            # rounds (coordinator-decided size, hard-capped there). Nodes that
+            # stalled or errored get nothing — the no-progress breaker and the
+            # duplicate guard stay in force.
+            if rounds_left <= 0:
+                if (wf_node_mode and not extended and extension_rounds > 0
+                        and last_progressed):
+                    extended = True
+                    rounds_left = extension_rounds
+                    db.event(role, task_id, "budget_extended",
+                             {"extension_rounds": extension_rounds,
+                              "after_rounds": round_index})
+                    print(f"[预算有界扩展] {role} task={task_id} +{extension_rounds} 轮",
+                          file=sys.stderr, flush=True)
+                else:
+                    break
+            rounds_left -= 1
+            round_index += 1
             messages,summary,did_compact=context.ensure(messages,summary,specs)
             if did_compact:
                 db.event(role,task_id,"context_compacted",{"summary_chars":len(summary),"messages":len(messages)})
@@ -398,8 +497,29 @@ async def run_tool_loop_with_memory(
             db.event(role,task_id,"llm_tool_requests",{"round":round_index+1,"tools":names})
             messages.append(assistant)
             print(f"[LLM 工具请求] {names}",file=sys.stderr,flush=True)
+            round_flags=[]
             for tc in tool_calls:
-                await _exec_one_tool(tc.id, tc.function.name, tc.function.arguments)
+                round_flags.append(await _exec_one_tool(
+                    tc.id, tc.function.name, tc.function.arguments))
+            # No-progress circuit breaker (workflow-node mode): a round where
+            # nothing actually executed successfully (all duplicates blocked /
+            # all errors) does not advance the task. Two in a row -> stop and
+            # summarize with what exists instead of burning rounds until the
+            # budget dies.
+            progressed = (not wf_node_mode) or any(
+                f and f["executed"] and not f["is_error"] for f in round_flags)
+            if progressed:
+                no_progress_rounds=0
+            else:
+                no_progress_rounds+=1
+                if no_progress_rounds>=2:
+                    db.event(role,task_id,"no_progress_stop",
+                             {"consecutive_rounds":no_progress_rounds,
+                              "last_round_tools":names})
+                    print(f"[无进展熔断] {role} task={task_id} 连续{no_progress_rounds}轮无有效进展，提前汇总",
+                          file=sys.stderr,flush=True)
+                    break
+            last_progressed = progressed
             forced_fn=None
         # Hard tool-round limit: return best-effort summary without further tools.
         messages,summary,_=context.ensure(messages,summary,specs)

@@ -1,9 +1,16 @@
 """MCP Tool Registry MVP: discovery, agent-specific allowlists and dispatch.
 
-Uses the high-level MCP Python SDK v2 Client. For each discovery/call a
-connection is opened and closed; move to persistent per-server sessions when
-throughput warrants it. This is a trusted-process library, NOT a secure network
-Gateway or an authenticated identity provider.
+Uses the high-level MCP Python SDK v2 Client. Each call opens and closes its
+own connection — deliberately: abandoned persistent sessions deadlock event
+loop teardown (async generator shutdown waits on orphaned stdio children), so
+session lifetime stays bound to a single request. The expensive part (tool
+DISCOVERY, which spawns every server once) is cached instead: refresh() is a
+no-op while a successfully discovered catalog is held, and the registry
+instance itself is cached per agent process (tool_agent._shared_mcp_registry),
+so a workflow no longer re-spawns all MCP servers on every A2A dispatch.
+
+This is a trusted-process library, NOT a secure network Gateway or an
+authenticated identity provider.
 """
 from __future__ import annotations
 
@@ -55,8 +62,15 @@ class ToolRegistry:
             )
         raise ValueError(f"Invalid transport for {server_id}: {cfg.get('transport')!r}")
 
-    async def refresh(self) -> dict[str, str]:
-        """Discover all tools. Offline servers produce errors, never stale grants."""
+    async def refresh(self, force: bool = False) -> dict[str, str]:
+        """Discover all tools. Offline servers produce errors, never stale grants.
+
+        Cached: once a discovery pass succeeded, later refresh() calls return
+        the stored errors without re-spawning any server (lite execution —
+        every A2A request used to pay full discovery cost). Pass force=True
+        to re-discover explicitly."""
+        if self.tools and not force:
+            return self.server_errors
         catalog: dict[str, ToolRecord] = {}
         errors: dict[str, str] = {}
         for server_id in self.servers:
@@ -119,3 +133,7 @@ class ToolRegistry:
             "structured_content": result.structured_content,
             "content": [block.model_dump(mode="json", exclude_none=True) for block in result.content],
         }
+
+    async def aclose(self) -> None:
+        """Compatibility hook: nothing persistent to release (per-call sessions)."""
+        return None

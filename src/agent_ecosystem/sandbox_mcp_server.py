@@ -64,6 +64,32 @@ def _sandbox_dir(sandbox_id: str) -> Path:
     return resolved
 
 
+def _shared_root() -> Path | None:
+    """Group-shared workspace mounted READ-ONLY at /workspace in every sandbox
+    container of this group (Final Fix P0: cross-agent file visibility).
+
+    The shared root must contain the per-sandbox roots (group layout:
+    <workspace>/<sandbox-id>/), be absolute, symlink-free, and stay inside
+    mcp_workspace/sandboxes — so one group's containers can never see another
+    group's files, and nothing can write back through this mount.
+    """
+    configured = os.environ.get("MAS_SHARED_ROOT")
+    if not configured:
+        return None
+    path = Path(configured)
+    if not path.is_absolute() or path.resolve() != path:
+        raise ValueError("Shared root must be absolute and not symlinked")
+    base = PROJECT_ROOT / "mcp_workspace" / "sandboxes"
+    ws = PROJECT_ROOT / "mcp_workspace"
+    if not (path == ws or path == base or path.is_relative_to(base)):
+        raise ValueError("Shared root must live inside mcp_workspace")
+    if not path.is_dir():
+        raise ValueError("Shared root is not a directory")
+    if not _root().is_relative_to(path):
+        raise ValueError("Sandbox root must be inside the shared root")
+    return path
+
+
 def _resolve_target(workdir: Path, path: str, *, allow_directory: bool = False) -> str:
     """Validate a file/directory and return its unambiguous absolute container path."""
     if not isinstance(path, str) or not path or "\\" in path or "\x00" in path:
@@ -89,8 +115,15 @@ def _resolve_target(workdir: Path, path: str, *, allow_directory: bool = False) 
 
 
 def _docker_args(name: str, workdir: Path, program: list[str]) -> list[str]:
-    """Construct a fixed, non-agent-configurable Docker invocation."""
-    return [
+    """Construct a fixed, non-agent-configurable Docker invocation.
+
+    The sandbox directory is mounted read-only at /work (as before). When a
+    group shared root is configured, it is additionally mounted READ-ONLY at
+    /workspace so every agent container in the group can read (and execute)
+    the files its teammates published — without any write path between
+    sandboxes and without crossing group boundaries.
+    """
+    args = [
         "docker", "run", "--rm", "--pull=never", "--name", name,
         "--network", "none", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges=true", "--pids-limit", "64",
@@ -100,8 +133,15 @@ def _docker_args(name: str, workdir: Path, program: list[str]) -> list[str]:
         "--workdir", "/work", "-e", "HOME=/tmp",
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-        DOCKER_IMAGE, *program,
     ]
+    shared = _shared_root()
+    if shared is not None:
+        args += [
+            "--mount", f"type=bind,src={shared},dst=/workspace,readonly",
+            "-e", "MAS_SHARED_WORKSPACE=/workspace",
+        ]
+    args += [DOCKER_IMAGE, *program]
+    return args
 
 
 async def _limited_read(stream: asyncio.StreamReader) -> tuple[str, bool]:
@@ -201,16 +241,30 @@ def create() -> dict:
     sandbox_id = uuid.uuid4().hex
     workdir = base / sandbox_id
     workdir.mkdir(mode=0o755, exist_ok=False)
+    shared = _shared_root()
     return {
         "sandbox_id": sandbox_id,
         "workspace": str(workdir),
-        "instructions": "Use filesystem_code:write_file to create .py files in this workspace.",
+        "instructions": (
+            "Use filesystem_code:write_file to create .py files in this workspace. "
+            + (f"Inside run_python/run_pytest containers your group's shared workspace "
+               f"is mounted READ-ONLY at /workspace (teammates' sandboxes and the "
+               f"artifacts/ directory are readable and executable from there, e.g. "
+               f"sys.path.insert(0, '/workspace/<teammate-sandbox-id>') or "
+               f"runpy.run_path('/workspace/<id>/script.py'); publish deliverables "
+               f"with artifacts:save / artifacts:save_from_sandbox.")
+               if shared else ""),
+        "shared_workspace_mount": "/workspace" if shared else None,
     }
 
 
 @mcp.tool()
 async def run_python(sandbox_id: str, script: str = "main.py", timeout_seconds: int = 30) -> dict:
-    """Run one existing Python file in a network-disabled, read-only Docker sandbox."""
+    """Run one existing Python file in a network-disabled, read-only Docker sandbox.
+
+    The group's shared workspace (all teammate sandboxes + artifacts/) is
+    mounted read-only at /workspace, so QA/verification agents can execute and
+    import code written by other agents without any file copying."""
     workdir = _sandbox_dir(sandbox_id)
     target = _resolve_target(workdir, script)
     outcome = await _execute_docker(workdir, ["python", "-B", target], timeout_seconds)
@@ -219,7 +273,10 @@ async def run_python(sandbox_id: str, script: str = "main.py", timeout_seconds: 
 
 @mcp.tool()
 async def run_pytest(sandbox_id: str, target: str = ".", timeout_seconds: int = 60) -> dict:
-    """Run pytest inside one sandbox, without network or writes to the workspace."""
+    """Run pytest inside one sandbox, without network or writes to the workspace.
+
+    Teammate code and published artifacts are readable (read-only) under
+    /workspace; point your own test files at those paths to verify them."""
     workdir = _sandbox_dir(sandbox_id)
     checked = _resolve_target(workdir, target, allow_directory=True)
     program = [

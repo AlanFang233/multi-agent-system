@@ -191,8 +191,14 @@ def _group_service(app: FastAPI, base_svc: Any, group_id: str) -> Any:
 
 def create_app(service: Any = None) -> FastAPI:
     app = FastAPI(title="Agent Coordinator — Phase 3")
-    from demo_results.scenario_1.web import router as meeting_room_demo_router
-    app.include_router(meeting_room_demo_router)
+    try:
+        from demo_results.scenario_1.web import router as meeting_room_demo_router
+    except ImportError:
+        # The meeting-room demo backend was rebuilt from runtime snapshots and may
+        # be absent in a fresh checkout; the core dashboard must still start.
+        meeting_room_demo_router = None
+    if meeting_room_demo_router is not None:
+        app.include_router(meeting_room_demo_router)
     app.state.service = service
     app.state.background_tasks = set()
     app.state.active_tasks = {}

@@ -51,6 +51,8 @@ def case_details(key: str) -> dict | None:
     snapshot = (SNAPSHOTS / entry["snapshot"]).resolve()
     if not snapshot.is_relative_to(SNAPSHOTS.resolve()):
         return None
+    if not (snapshot / "workflow.json").is_file():
+        return None
     run = json.loads((snapshot / "workflow.json").read_text(encoding="utf-8"))
     workflow = run["workflow"]
     group_id = workflow["metadata"].get("group_id", "")

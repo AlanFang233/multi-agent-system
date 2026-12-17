@@ -110,6 +110,7 @@ class GroupService:
             if row is None:
                 return None
             agents_data = json.loads(row["agents_json"])
+            by_role = {a["agent_id"].split(":")[-1]: a for a in agents_data}
             agent_rows = conn.execute(
                 "SELECT * FROM group_agents WHERE group_id=?", (group_id,)
             ).fetchall()
@@ -119,6 +120,7 @@ class GroupService:
                     role_prompt=r["role_prompt"],
                     capabilities=json.loads(r["capabilities_json"]),
                     port=r["port"], pid=r["pid"],
+                    mcp_tools=by_role.get(r["agent_id"].split(":")[-1], {}).get("mcp_tools"),
                 ) for r in agent_rows
             ]
             return Group(
@@ -215,7 +217,7 @@ class GroupService:
                 conn.execute(
                     "INSERT OR REPLACE INTO group_agents(agent_id, group_id, role_name, "
                     "role_prompt, capabilities_json, port, pid) VALUES(?,?,?,?,?,?,?)",
-                    (agent.agent_id, group_id, role_name, agent.role_prompt,
+                    (agent.agent_id, group_id, agent.role_name, agent.role_prompt,
                      json.dumps(agent.capabilities), agent.port, 0),
                 )
                 conn.commit()

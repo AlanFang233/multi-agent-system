@@ -263,7 +263,7 @@ class DagScheduler:
             deps = [by_id[d] for d in node.dependencies if d in by_id]
             if any(d.status in (NodeStatus.FAILED, NodeStatus.CANCELLED) for d in deps):
                 continue  # cascade already applied by _fail_downstream
-            if all(d.status == NodeStatus.COMPLETED for d in deps):
+            if all(d.status in (NodeStatus.COMPLETED, NodeStatus.PARTIAL) for d in deps):
                 ready.append(node)
         ready.sort(key=lambda n: (-n.priority, n.created_at, n.node_id))
         for node in ready:
@@ -329,20 +329,18 @@ class DagScheduler:
         node.metadata["dispatches"] = int(node.metadata.get("dispatches", 0)) + 1
         node.metadata["last_agent"] = outcome.agent_id
         if outcome.ok:
-            transition_node(node, NodeStatus.COMPLETED, result=outcome.result)
+            evidence = outcome.evidence or {}
+            stopped = ("budget_exhausted", "no_progress_stop", "model_output_truncated")
+            status = NodeStatus.PARTIAL if any(evidence.get(key) for key in stopped) else NodeStatus.COMPLETED
+            transition_node(node, status, result=outcome.result)
             node.evidence_refs = list(outcome.evidence_refs)
             if outcome.evidence is not None:
-                node.metadata["evidence"] = outcome.evidence
-                # Final Fix: honest termination flags travel with the node so
-                # synthesis and the deliverable check can see them.
-                if outcome.evidence.get("budget_exhausted"):
-                    node.metadata["budget_exhausted"] = True
-                if outcome.evidence.get("budget_extended"):
-                    node.metadata["budget_extended"] = True
-                if outcome.evidence.get("no_progress_stop"):
-                    node.metadata["no_progress_stop"] = True
+                node.metadata["evidence"] = evidence
+                for key in (*stopped, "budget_extended"):
+                    if evidence.get(key):
+                        node.metadata[key] = True
             self.store.save_node(node)
-            self._emit("node_completed", {
+            self._emit(f"node_{status.value}", {
                 "workflow_id": workflow.workflow_id, "node_id": node.node_id,
                 "agent": outcome.agent_id, "duration_s": outcome.duration_seconds,
                 "evidence_refs": len(node.evidence_refs),

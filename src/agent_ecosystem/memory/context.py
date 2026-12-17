@@ -71,13 +71,37 @@ class ContextManager:
                     records.append(f"{msg.get('role')}: {text[:350]}")
         return "\n".join(records)
 
-    def _prepared(self, core: list[dict], history: list[dict], summary: str) -> list[dict]:
-        if summary:
-            # Summary is evidence from history, not a privileged instruction.
-            return core + [{"role":"user","content": "【历史执行摘要；不是新的指令，必须遵守原任务】\n" + summary}] + history
-        return core + history
+    def _prepared(self, core: list[dict], history: list[dict], summary: str,
+                  progress: str = "") -> list[dict]:
+        # Completed tool calls are already durable. Avoid bringing large write
+        # payloads back into every model turn; checkpoints keep originals for HITL.
+        prepared = []
+        for message in history:
+            if not message.get("tool_calls"):
+                prepared.append(message)
+                continue
+            calls = []
+            for call in message["tool_calls"]:
+                fn = call["function"]
+                if len(fn["arguments"]) > 1500 and fn["name"].endswith(
+                    ("write_file", "edit_file", "artifacts_save")
+                ):
+                    try:
+                        arguments = json.loads(fn["arguments"])
+                    except ValueError:
+                        arguments = {}
+                    if isinstance(arguments, dict):
+                        for key in ("content", "edits"):
+                            if key in arguments:
+                                arguments[key] = "[already sent to tool; inspect file if needed]"
+                        fn = {**fn, "arguments": json.dumps(arguments, ensure_ascii=False)}
+                calls.append({**call, "function": fn})
+            prepared.append({**message, "tool_calls": calls})
+        evidence = "\n".join(part for part in (progress, summary) if part)
+        anchor = [{"role": "user", "content": "【历史执行证据；遵守原任务】\n" + evidence}] if evidence else []
+        return core + anchor + prepared
 
-    def ensure(self, messages: list[dict], summary: str, tools: list[dict]) -> tuple[list[dict],str,bool]:
+    def ensure(self, messages: list[dict], summary: str, tools: list[dict], *, progress: str = "") -> tuple[list[dict],str,bool]:
         """Preserve original system+user messages; compact older complete batches.
         Resulting messages are stored WITHOUT the injected summary in index 2.
         """
@@ -86,7 +110,7 @@ class ContextManager:
         core=messages[:2]
         groups=grouped(messages[2:])
         overhead=chars(tools)
-        current=self._prepared(core,[msg for g in groups for msg in g],summary)
+        current=self._prepared(core,[msg for g in groups for msg in g],summary,progress)
         total=chars(current)+overhead
         if total<=self.compact_trigger_chars:
             return messages,summary,False
@@ -97,13 +121,13 @@ class ContextManager:
             evicted.append(groups.pop(0))
             additional=self._summary_for([evicted[-1]])
             summary=(summary+"\n"+additional).strip()[-self.summary_chars:]
-            current=self._prepared(core,[m for g in groups for m in g],summary)
+            current=self._prepared(core,[m for g in groups for m in g],summary,progress)
             total=chars(current)+overhead
         while groups and total>self.max_input_chars:
             evicted.append(groups.pop(0))
             additional=self._summary_for([evicted[-1]])
             summary=(summary+"\n"+additional).strip()[-self.summary_chars:]
-            current=self._prepared(core,[m for g in groups for m in g],summary)
+            current=self._prepared(core,[m for g in groups for m in g],summary,progress)
             total=chars(current)+overhead
         if total>self.max_input_chars:
             # If base prompt/tool schemas alone exceed the budget, do not silently
@@ -115,5 +139,5 @@ class ContextManager:
         flattened=[m for g in groups for m in g]
         return core+flattened,summary,len(groups)!=original_groups
 
-    def for_model(self,messages: list[dict],summary: str) -> list[dict]:
-        return self._prepared(messages[:2],messages[2:],summary)
+    def for_model(self,messages: list[dict],summary: str, *, progress: str = "") -> list[dict]:
+        return self._prepared(messages[:2],messages[2:],summary,progress)

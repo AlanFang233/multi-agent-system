@@ -70,3 +70,34 @@ def test_a2a_tool_in_llm_loop():
         ))
         assert used == ["a2a:delegate_task"]
         assert "仓库尚无提交" in answer
+
+
+def test_planned_node_preserves_dag_ownership_without_removing_standalone_delegation(tmp_path):
+    from agent_ecosystem.memory.runner import run_tool_loop_with_memory
+
+    config = tmp_path / "registry.yaml"
+    config.write_text(
+        "agents:\n  research:\n    url: http://127.0.0.1:8001\n"
+        "  coding:\n    url: http://127.0.0.1:8002\n"
+        "delegation:\n  research: [coding]\n  coding: []\n",
+        encoding="utf-8",
+    )
+    memory = tmp_path / "memory.yaml"
+    memory.write_text(f"database: {tmp_path / 'agent_memory.sqlite'}\n", encoding="utf-8")
+    registry = AgentDelegationRegistry(DummyMCP(), config)
+    seen = []
+
+    async def model(**kwargs):
+        seen.append({tool["function"]["name"].split("_", 2)[-1] for tool in kwargs["tools"]})
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="Done.", tool_calls=[]),
+        )])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=model)))
+    for task, kind in (("wf_fixture:node_fixture:0", "analysis"), ("standalone", "")):
+        asyncio.run(run_tool_loop_with_memory(
+            role="research", prompt="Analyze the evidence", registry=registry, client=client,
+            model="fake", task_id=task, node_kind=kind, config_path=memory,
+        ))
+    assert seen[0] == seen[1] - {"a2a_delegate_task"}
+    assert "a2a_delegate_task" in seen[1]

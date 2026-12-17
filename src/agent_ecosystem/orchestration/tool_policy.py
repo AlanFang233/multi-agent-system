@@ -250,6 +250,10 @@ class ToolPolicy:
             path = arguments.get("path")
             if not isinstance(path, str) or not path:
                 return "hitl", "write without a valid path argument"
+            if ".." in PurePosixPath(path.replace("\\", "/")).parts:
+                return "hitl", "workspace path contains traversal"
+            if self.workspace_root and path.startswith("/workspace/"):
+                path = path.removeprefix("/workspace/")
             if _is_unsafe_path(path):
                 if self._inside(self.workspace_root, path):
                     return "auto", "absolute path inside group workspace"
@@ -261,8 +265,19 @@ class ToolPolicy:
             if self.sandbox_root is None and self.workspace_root is None:
                 return "hitl", "no configured sandbox root (fail closed)"
             for key, value in arguments.items():
-                if isinstance(value, str) and _is_unsafe_path(value) \
-                        and key != "sandbox_id":
+                if (key in {"script", "target"} and isinstance(value, str)
+                        and value.startswith("/workspace/") and self.sandbox_root):
+                    value = value.removeprefix("/workspace/")
+                elif (key in {"script", "target"} and isinstance(value, str) and
+                      ".." not in PurePosixPath(value).parts and self._inside(self.sandbox_root, value)):
+                    value = Path(value).resolve().relative_to(self.sandbox_root).as_posix()
+                if (key in {"script", "target"} and isinstance(value, str)
+                        and value.startswith("/workspace/") and self.sandbox_root):
+                    value = value.removeprefix("/workspace/")
+                elif (key in {"script", "target"} and isinstance(value, str) and
+                      ".." not in PurePosixPath(value).parts and self._inside(self.sandbox_root, value)):
+                    value = Path(value).resolve().relative_to(self.sandbox_root).as_posix()
+                if isinstance(value, str) and _is_unsafe_path(value) and key != "sandbox_id":
                     return "hitl", f"sandbox argument {key!r} escapes the sandbox root"
             return "auto", "Docker-isolated sandbox confined to group workspace"
         return "auto", "read/search/analysis tool (never gated)"

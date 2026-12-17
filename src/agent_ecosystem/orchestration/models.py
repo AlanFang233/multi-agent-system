@@ -31,12 +31,13 @@ class NodeStatus(str, Enum):
     WAITING_INPUT = "waiting_input"  # reserved for Phase 3 HITL suspension
     BLOCKED = "blocked"              # reserved: parent of delegated sub-work
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
 
 TERMINAL_NODE_STATUSES = frozenset(
-    {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELLED}
+    {NodeStatus.COMPLETED, NodeStatus.PARTIAL, NodeStatus.FAILED, NodeStatus.CANCELLED}
 )
 
 
@@ -45,6 +46,7 @@ class WorkflowStatus(str, Enum):
     RUNNING = "running"
     PAUSED = "paused"      # reserved for Phase 3
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -68,6 +70,20 @@ class SubtaskSpec(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     priority: int = Field(default=0, ge=0, le=9)
     kind: str = Field(default="generic")
+    required_files: list[str] = Field(default_factory=list, max_length=24)
+    handoff_files: list[str] = Field(default_factory=list, max_length=24)
+    preferred_agent: str | None = Field(default=None, max_length=160)
+
+    @field_validator("required_files", "handoff_files")
+    @classmethod
+    def _validate_files(cls, values: list[str]) -> list[str]:
+        from pathlib import PurePosixPath
+        for value in values:
+            path = PurePosixPath(value)
+            if (not path.parts or path.is_absolute() or ".." in path.parts
+                    or "\\" in value or "\0" in value or ":" in value or len(value) > 240):
+                raise ValueError("required_files must contain workspace-relative file paths")
+        return list(dict.fromkeys(PurePosixPath(value).as_posix() for value in values))
 
     @field_validator("required_capabilities")
     @classmethod

@@ -12,18 +12,7 @@ cd "$ROOT"
 
 MODE="--mock"
 if [[ "${1:-}" == "--real" ]]; then
-  MODE=""
-  if [[ ! -f .env.hkgai.bak ]]; then
-    echo "Missing .env.hkgai.bak (real-model credentials)." >&2
-    exit 1
-  fi
-  # Env vars override .env (pydantic-settings precedence); key is never printed.
-  while IFS='=' read -r k v; do
-    case "$k" in ''|\#*) continue ;; OPENAI_*) ;; *) continue ;; esac
-    v="$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    export "$k=$v"
-  done < .env.hkgai.bak
-  echo "LLM backend: ${OPENAI_BASE_URL} model=${OPENAI_MODEL} (key loaded, not shown)"
+  exec .venv/bin/python scripts/demo_web_server.py --port 8000
 fi
 
 exec bash scripts/start_coordinator.sh $MODE

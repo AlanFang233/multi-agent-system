@@ -97,10 +97,49 @@ def enforce_required_tools(spec: TeamSpec, root: Path = ROOT) -> TeamSpec:
         required: set[str] = set()
         for cap in agent.capabilities:
             required |= set(allowed_map["required_tools"].get(cap, []))
+        if "evidence_synthesis" in agent.capabilities:
+            required.add("filesystem:list_directory")
         missing = sorted((required & profile) - set(agent.mcp_tools))
         if missing:
             agent.mcp_tools = sorted(set(agent.mcp_tools) | set(missing))
     return spec
+
+
+def resolve_profiles(spec: TeamSpec, root: Path = ROOT) -> TeamSpec:
+    """Fit generated assignments within the existing profile allowlists."""
+    policy = catalog(root)
+    profiles = {name: set(tools) for name, tools in policy["tool_profiles"].items()}
+    known_tools = set().union(*profiles.values())
+    requirements = policy["required_tools"]
+    for agent in spec.agents:
+        current = profiles[agent.tool_profile]
+        requested = set(agent.mcp_tools)
+        if requested - known_tools:
+            raise ValueError(f"Unknown MCP tools for {agent.agent_id}: {sorted(requested - known_tools)}")
+        required = set().union(*(requirements.get(cap, ()) for cap in agent.capabilities))
+        if not required <= current:
+            candidates = [name for name, tools in profiles.items() if required <= tools]
+            if candidates:
+                agent.tool_profile = min(candidates, key=lambda name: (
+                    len(requested - profiles[name]), len(profiles[name]), name,
+                ))
+                current = profiles[agent.tool_profile]
+            else:
+                # An evidence consumer need not repeat a teammate's authorized research.
+                covered = {
+                    cap for other in spec.agents if other is not agent
+                    for cap in other.capabilities
+                    if set(requirements.get(cap, ())) <= profiles[other.tool_profile]
+                }
+                retained = [cap for cap in agent.capabilities
+                            if set(requirements.get(cap, ())) <= current or cap not in covered]
+                if retained and set().union(*(requirements.get(cap, ()) for cap in retained)) <= current:
+                    agent.capabilities = retained
+        # Generated optional suggestions do not create a permission grant.
+        # Keep only tools allowed by the selected profile, then add its
+        # authorized capability minimums. Provision validates again.
+        agent.mcp_tools = [tool for tool in agent.mcp_tools if tool in current]
+    return enforce_required_tools(spec, root)
 
 
 def validate_policy(spec: TeamSpec, root: Path = ROOT) -> None:
@@ -150,10 +189,17 @@ async def plan_team(
         {"role": "system", "content": (
             "Design a team exactly matching the user's agent count and responsibilities. "
             "Return submit_team structured output. Select capabilities and MCP tools ONLY "
-            "from the supplied catalog, using minimum permissions. Assign evidence_synthesis "
+            "from the supplied catalog, using minimum permissions. Assign capabilities for each role's "
+            "primary responsibility; a role consuming a teammate's research does not need search tools. "
+            "Copy any supplied verbatim role prompt into responsibilities unchanged. Assign evidence_synthesis "
             "to one of the requested agents; never add a hidden agent. Write 1-4 concrete "
             "instruction-only skills per agent: triggers, steps, evidence and acceptance "
-            "criteria. No executable scripts, installation, secrets or permission overrides. "
+            "criteria. For text deliverables, assign artifacts:save to the responsible writer "
+            "when available, and artifacts:read_workspace to consumers. Use the writing capability "
+            "for writers, presentation authors and release-document owners, and sandbox_execution plus "
+            "file_editing for QA roles that create independent executable tests. The project has no "
+            "Git repository inside a fresh workspace; use git_audit only if the role needs an actual repository. "
+            "No executable scripts, installation, secrets or permission overrides. "
             "Use [[CLARIFY: question]] when task information is missing. "
             "If the user's count contradicts their roles, ask them to clarify in the error."
             "\nApply these trusted Coordinator Skills and templates:\n"
@@ -178,11 +224,35 @@ async def plan_team(
         try:
             if choice.finish_reason == "length":
                 raise ValueError("Team proposal truncated")
-            spec = TeamSpec.model_validate(extract_json_payload(raw))
+            payload = extract_json_payload(raw)
+            if isinstance(payload, dict) and isinstance(payload.get("agents"), list):
+                # Generated skill prose can contain commentary fields. Only the
+                # three instruction-only schema fields ever enter a group bundle.
+                for agent in payload["agents"]:
+                    if isinstance(agent, dict) and isinstance(agent.get("skills"), list):
+                        agent["skills"] = [
+                            {k: v for k, v in skill.items() if k in SkillSpec.model_fields}
+                            if isinstance(skill, dict) else skill
+                            for skill in agent["skills"]
+                        ]
+            spec = TeamSpec.model_validate(payload)
             if count is not None and spec.agent_count != count:
                 raise ValueError(f"User requested exactly {count} agents")
+            for heading, role_prompt in re.findall(
+                r"^##[ \t]+([^\r\n]+)\r?\n\s*\x60{3}text\r?\n(.*?)\r?\n\x60{3}[ \t]*$",
+                prompt, re.MULTILINE | re.DOTALL,
+            ):
+                label, _, suffix = heading.partition("(")
+                hinted_id = suffix.rstrip(") ").replace("_", "-").lower()
+                role = label.strip().casefold()
+                matches = [a for a in spec.agents if a.agent_id == hinted_id or
+                           a.role_name.casefold() == role]
+                if len(matches) != 1:
+                    raise ValueError(f"Expected exactly one agent for supplied role {heading}")
+                matches[0].role_name = label.strip()
+                matches[0].responsibilities = [role_prompt]
+            resolve_profiles(spec, root)
             validate_policy(spec, root)
-            enforce_required_tools(spec, root)
             break
         except ValueError as exc:
             if attempt:
@@ -291,19 +361,16 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
         if server_id in configs["mcp_registry.yaml"]["servers"]:
             cfg = configs["mcp_registry.yaml"]["servers"][server_id]
             cfg["env"] = {**cfg.get("env", {}), "MAS_FILESYSTEM_ROOT": str(work_root)}
+    if "git" in configs["mcp_registry.yaml"]["servers"]:
+        cfg = configs["mcp_registry.yaml"]["servers"]["git"]
+        cfg["args"] = [*cfg["args"][:-1], str(work_root)]
+        cfg["env"] = {**cfg.get("env", {}), "MAS_GROUP_GIT_ROOT": str(work_root)}
     if "sandbox" in configs["mcp_registry.yaml"]["servers"]:
         cfg = configs["mcp_registry.yaml"]["servers"]["sandbox"]
-        cfg["env"] = {**cfg.get("env", {}), "MAS_SANDBOX_ROOT": str(work_root),
-                      # Final Fix P0: every sandbox container of this group also
-                      # mounts the shared workspace READ-ONLY at /workspace.
-                      "MAS_SHARED_ROOT": str(work_root)}
+        cfg["env"] = {**cfg.get("env", {}), "MAS_SANDBOX_ROOT": str(work_root)}
     if "artifacts" in configs["mcp_registry.yaml"]["servers"]:
-        artifacts_root = work_root / "artifacts"
-        artifacts_root.mkdir(parents=True, exist_ok=True)
         cfg = configs["mcp_registry.yaml"]["servers"]["artifacts"]
-        cfg["env"] = {**cfg.get("env", {}),
-                      "MAS_ARTIFACTS_ROOT": str(artifacts_root),
-                      "MAS_GROUP_ID": group_id}
+        cfg["env"] = {**cfg.get("env", {}), "MAS_ARTIFACTS_ROOT": str(work_root / "artifacts")}
     for name, config in configs.items():
         (path / name).write_text(yaml.safe_dump(config, allow_unicode=True))
     (path / "manifest.json").write_text(json.dumps(

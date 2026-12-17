@@ -57,7 +57,8 @@ def test_hard_cap_never_exceeded():
 # ── runner extension behaviour ───────────────────────────────────────────────
 
 class OneToolRegistry:
-    def __init__(self, fail_from=None):
+    def __init__(self, workspace, fail_from=None):
+        self.workspace = workspace
         self.calls = 0
         self.fail_from = fail_from
 
@@ -73,6 +74,7 @@ class OneToolRegistry:
         self.calls += 1
         if self.fail_from and self.calls >= self.fail_from:
             return {"is_error": True, "structured_content": {"error": "boom"}}
+        (self.workspace / arguments["path"]).write_text(arguments["content"], encoding="utf-8")
         return {"is_error": False, "structured_content": {"ok": self.calls}}
 
 
@@ -116,15 +118,29 @@ memory_retrieval_limit: 2
     return f
 
 
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    registry = tmp_path / "mcp.yaml"
+    registry.write_text(
+        f"servers:\n  filesystem_code:\n    env:\n      MAS_FILESYSTEM_ROOT: {root}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAS_MCP_REGISTRY", str(registry))
+    monkeypatch.delenv("MAS_STRICT_APPROVALS", raising=False)
+    return root
+
+
 WF = "wf_b:node_n:0"
 
 
 @pytest.mark.asyncio
-async def test_extension_granted_once_when_progressing(tmp_path):
+async def test_extension_granted_once_when_progressing(tmp_path, workspace):
     from agent_ecosystem.orchestration.sqlite_store import SQLiteWorkflowStore
     orch = tmp_path / "orch.sqlite"
     SQLiteWorkflowStore(orch)
-    reg = OneToolRegistry()
+    reg = OneToolRegistry(workspace)
     client = ScriptedClient(tool_rounds=30)
     answer, used = await run_tool_loop_with_memory(
         role="coding", prompt="build", registry=reg, client=client, model="fake",
@@ -133,6 +149,8 @@ async def test_extension_granted_once_when_progressing(tmp_path):
     # 2 base rounds + ONE 2-round extension, then honest budget summary
     assert reg.calls == 4
     assert answer == "final-summary"
+    assert (workspace / "f4.py").read_text() == "4"
+    assert sorted(p.name for p in workspace.iterdir()) == [f"f{i}.py" for i in range(1, 5)]
     db = MemoryDB(tmp_path / "mem.sqlite")
     types = [e["event_type"] for e in db.events("coding", WF)]
     assert types.count("budget_extended") == 1
@@ -140,11 +158,11 @@ async def test_extension_granted_once_when_progressing(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_no_extension_when_stalled(tmp_path):
+async def test_no_extension_when_stalled(tmp_path, workspace):
     from agent_ecosystem.orchestration.sqlite_store import SQLiteWorkflowStore
     orch = tmp_path / "orch.sqlite"
     SQLiteWorkflowStore(orch)
-    reg = OneToolRegistry(fail_from=2)  # round 2 errors -> no progress
+    reg = OneToolRegistry(workspace, fail_from=2)  # round 2 errors -> no progress
     client = ScriptedClient(tool_rounds=30)
     await run_tool_loop_with_memory(
         role="coding", prompt="build", registry=reg, client=client, model="fake",
@@ -157,11 +175,11 @@ async def test_no_extension_when_stalled(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_extension_is_single_and_capped(tmp_path):
+async def test_extension_is_single_and_capped(tmp_path, workspace):
     from agent_ecosystem.orchestration.sqlite_store import SQLiteWorkflowStore
     orch = tmp_path / "orch.sqlite"
     SQLiteWorkflowStore(orch)
-    reg = OneToolRegistry()
+    reg = OneToolRegistry(workspace)
     client = ScriptedClient(tool_rounds=50)
     await run_tool_loop_with_memory(
         role="coding", prompt="build", registry=reg, client=client, model="fake",
@@ -225,6 +243,34 @@ def test_synthesis_prompt_carries_check_and_marker_rule():
     assert "[DELIVERABLE CHECK]" in text
     assert "DELIVERABLE_STATUS: COMPLETED | PARTIAL | FAILED" in text
     assert "sha256_ok=True" in text
+    assert "verification-kind nodes=[] 仅表示计划中没有独立 QA 节点" in text
+    assert "workflow write integrity=verified" in text
+
+
+def test_summary_only_synthesis_must_return_verdict_without_tools():
+    wf = Workflow(goal="Write the verified guide", status=WorkflowStatus.RUNNING)
+    node = WorkflowNode(workflow_id=wf.workflow_id, plan_key="syn",
+                        description="d", required_capabilities=["evidence_synthesis"],
+                        assigned_agent="a", kind="synthesis")
+    node.metadata.update(summary_only=True, deliverable_check="- required files: ['artifacts/guide.md']")
+    prompt = render_node_prompt(wf, node, [("review", "Verdict: PASS")], [])
+    assert "Do not call tools. Respond now" in prompt
+    assert "DELIVERABLE_STATUS: COMPLETED" in prompt
+    assert "artifacts/guide.md" in prompt
+    assert "Verdict: PASS" in prompt
+    assert "directly use your own tools" not in prompt
+
+
+def test_continuation_prompt_includes_existing_file_hash():
+    wf = Workflow(goal="Revise the shared guide", status=WorkflowStatus.RUNNING)
+    wf.metadata["existing_workspace_refs"] = [{"path": "artifacts/guide.md", "size": 120,
+                                                "sha256": "a" * 64}]
+    node = WorkflowNode(workflow_id=wf.workflow_id, plan_key="revise",
+                        description="Revise", required_capabilities=["writing"],
+                        assigned_agent="a", kind="writing")
+    prompt = render_node_prompt(wf, node, [], [])
+    assert "[EXISTING WORKSPACE FILES]" in prompt
+    assert "artifacts/guide.md" in prompt and "a" * 64 in prompt
 
 
 def test_parse_deliverable_status():
@@ -232,3 +278,136 @@ def test_parse_deliverable_status():
     assert parse_deliverable_status("noise\nDELIVERABLE_STATUS: FAILED") == "FAILED"
     assert parse_deliverable_status("all good") == "UNSPECIFIED"
     assert parse_deliverable_status(None) == "UNSPECIFIED"
+
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("complete", WorkflowStatus.COMPLETED),
+        ("qa_skipped", WorkflowStatus.PARTIAL),
+        ("qa_failed", WorkflowStatus.PARTIAL),
+        ("tampered", WorkflowStatus.PARTIAL),
+        ("stub", WorkflowStatus.PARTIAL),
+        ("all_missing", WorkflowStatus.FAILED),
+        ("budget", WorkflowStatus.PARTIAL),
+        ("budget_validated", WorkflowStatus.COMPLETED),
+        ("blocking", WorkflowStatus.PARTIAL),
+        ("fact_check", WorkflowStatus.COMPLETED),
+        ("none_markers", WorkflowStatus.COMPLETED),
+    ],
+)
+async def test_workflow_verdict_follows_real_delivery_facts(tmp_path, mode, expected):
+    from agent_ecosystem.orchestration.scheduler import DispatchOutcome
+    from agent_ecosystem.orchestration.service import WorkflowService
+    from agent_ecosystem.workspace import file_reference
+    from orchestration_support import FakePlanner, TEST_CARDS
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    # A file from an earlier workflow cannot satisfy a current requirement.
+    (ws / "stale.md").write_text("old content")
+    plan = [
+        {"key": "build", "description": "write files", "kind": "implementation",
+         "required_capabilities": ["file_editing"], "required_files": ["app.py", "usage.md"]},
+        {"key": "qa", "description": "run tests", "kind": "verification",
+         "required_capabilities": ["sandbox_execution"], "depends_on": ["build"]},
+    ]
+    if mode == "fact_check":
+        plan[1]["required_capabilities"] = ["web_search"]
+    if mode == "all_missing":
+        plan[0]["required_files"] = ["app.py", "stale.md"]
+
+    async def dispatch(node, workflow, agent_id, task_id):
+        evidence = {"tool_events": []}
+        if node.plan_key == "build" and mode != "all_missing":
+            for idx, name in enumerate(("app.py", "usage.md"), start=1):
+                (ws / name).write_text(
+                    "# Usage\n\nStatus: DRAFT — content to follow.\n"
+                    if mode == "stub" and name == "usage.md" else
+                    ("def availability():\n    return ['Aurora']\n" if name == "app.py" else
+                     "# Usage\n\nRun the program to list available rooms.\n"))
+                evidence["tool_events"].append({
+                    "event_id": idx, "workspace_file": file_reference(ws, name), "is_error": False,
+                })
+            if mode in {"budget", "budget_validated"}:
+                evidence["budget_exhausted"] = True
+        if node.plan_key == "qa" and mode not in {"qa_skipped", "fact_check", "budget"}:
+            assert node.metadata["workspace_handoffs"] or mode == "all_missing"
+            evidence["tool_events"].append({
+                "event_id": 10, "tool_id": "sandbox:run_pytest",
+                "verification": {"sandbox_id": "qa", "target": "test_app.py", "passed": mode != "qa_failed"},
+            })
+        result = "Node returned."
+        if node.kind == "synthesis":
+            if mode == "tampered":
+                (ws / "usage.md").write_text("truncated")
+            result = "DELIVERABLE_STATUS: COMPLETED\nCandidate delivery."
+            if mode == "blocking":
+                result += "\n- BLOCKING: Input validation is unfinished."
+            if mode == "none_markers":
+                result += "\n- MISSING: none\n- BLOCKING: none"
+        return DispatchOutcome(node_id=node.node_id, ok=True, agent_id=agent_id,
+                               result=result, evidence=evidence)
+
+    service = WorkflowService(
+        planner=FakePlanner(plan), config={"memory_database": str(tmp_path / "mem.sqlite")},
+        dispatcher_factory=lambda _: dispatch, agent_cards=TEST_CARDS, provider_kind="mock",
+    )
+    workflow = await service.submit("Deliver working and tested code.")
+    assert workflow.status == expected, workflow.model_dump()
+    assert workflow.final_result.startswith(f"DELIVERABLE_STATUS: {expected.value.upper()}")
+    if mode == "budget":
+        assert (ws / "app.py").is_file()
+    if mode == "budget_validated":
+        assert "later sandbox verification passed" in workflow.final_result
+        assert workflow.metadata["budget_exhausted_nodes"] == ["build"]
+        build = next(n for n in service.store.list_nodes(workflow.workflow_id) if n.plan_key == "build")
+        assert build.status.value == "partial"
+
+
+def test_configured_budget_aliases_and_quick_research():
+    from agent_ecosystem.orchestration.service import load_orchestration_config
+    cfg = load_orchestration_config()
+    assert budget_for_kind("coding", cfg) == (16, 4)
+    assert budget_for_kind("QA", cfg) == (14, 2)
+    assert budget_for_kind("writing", cfg) == (14, 4)
+    assert budget_for_kind("research", cfg) == (8, 0)
+    assert budget_for_kind("deep_research", cfg) == (12, 2)
+
+
+@pytest.mark.parametrize("path", ["../escape.py", "/abs.py", "a/../../outside.py", "C:\\elsewhere"])
+def test_plan_rejects_outside_required_files(path):
+    from agent_ecosystem.orchestration.models import SubtaskSpec
+    with pytest.raises(ValueError):
+        SubtaskSpec(key="n", description="produce file", required_capabilities=["coding"],
+                    required_files=[path])
+
+
+
+async def test_length_finish_cannot_execute_truncated_tool_arguments(tmp_path, workspace):
+    from agent_ecosystem.orchestration.service import collect_evidence
+    from agent_ecosystem.orchestration.sqlite_store import SQLiteWorkflowStore
+
+    orch = tmp_path / "orch.sqlite"
+    SQLiteWorkflowStore(orch)
+    registry = OneToolRegistry(workspace)
+    client = ScriptedClient(tool_rounds=1)
+    scripted = client.chat.completions.create
+
+    async def finish_at_limit(**kwargs):
+        response = await scripted(**kwargs)
+        if kwargs.get("tool_choice") != "none":
+            response.choices[0].finish_reason = "length"
+        return response
+
+    client.chat.completions.create = finish_at_limit
+    await run_tool_loop_with_memory(
+        role="coding", prompt="write a careful deliverable", registry=registry, client=client,
+        model="fake", task_id=WF, max_rounds=4, config_path=mem_cfg(tmp_path, orch),
+    )
+    evidence = collect_evidence("coding", WF, tmp_path / "mem.sqlite")
+    assert registry.calls == 0
+    assert not list(workspace.iterdir())
+    assert evidence["model_output_truncated"]
+    assert not evidence["budget_exhausted"]

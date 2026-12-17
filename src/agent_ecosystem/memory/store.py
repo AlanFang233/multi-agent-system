@@ -176,8 +176,11 @@ class MemoryDB:
         if row is None:
             raise PermissionError("result not found or belongs to another task/agent")
         body = row["body"]
+        if start > len(body):
+            raise ValueError(f"Result offset exceeds {len(body)} characters; use the returned end")
         return {"result_id":result_id, "tool_id":row["tool_id"],
                 "start":start,"end":min(len(body),start+length),"total_chars":len(body),
+                "complete":start + length >= len(body),
                 "truncated_at_storage":bool(row["is_truncated"]),
                 "text":body[start:start+length]}
 

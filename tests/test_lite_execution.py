@@ -336,7 +336,13 @@ async def test_duplicate_identical_call_is_blocked_and_cached(tmp_path, monkeypa
     SQLiteWorkflowStore(orch)
     monkeypatch.setenv("MAS_MCP_REGISTRY", str(group_registry_config(tmp_path)))
     args = {"path": "app.py", "content": "print(1)"}
-    reg = WriteRegistry()
+    class WorkspaceWriteRegistry(WriteRegistry):
+        async def call(self, agent_id, tool_id, arguments):
+            result = await super().call(agent_id, tool_id, arguments)
+            (tmp_path / "group-ws" / arguments["path"]).write_text(arguments["content"])
+            return result
+
+    reg = WorkspaceWriteRegistry()
     client = make_client("write", [
         ("filesystem_code_write_file", args, 1),   # executed
         ("filesystem_code_write_file", args, 1),   # identical -> blocked
@@ -448,3 +454,40 @@ def test_team_role_prompt_wrapper_has_clarification_discipline():
     assert "Execution efficiency" in prompt
     # teacher verbatim responsibilities still pass through untouched
     assert "Coordinate the work and deliver the report." in prompt
+
+
+
+async def test_identical_failed_tool_is_cached_with_clear_feedback(tmp_path, monkeypatch):
+    orch = tmp_path / "orch.sqlite"
+    SQLiteWorkflowStore(orch)
+    monkeypatch.setenv("MAS_MCP_REGISTRY", str(group_registry_config(tmp_path)))
+    reg = WriteRegistry(fail_writes=True)
+    args = {"path": "missing.py", "content": "1"}
+    client = make_client("write", [
+        ("filesystem_code_write_file", args, 1),
+        ("filesystem_code_write_file", args, 1),
+        "reported failure",
+    ])
+    await run_tool_loop_with_memory(role="coding", prompt="try safely", registry=reg, client=client,
+                                    model="fake", max_rounds=10, task_id=WF_TASK,
+                                    config_path=memory_config(tmp_path, orch))
+    assert len(reg.calls) == 1
+    latest = client.calls[-1]["messages"]
+    assert any("Identical call skipped" in (m.get("content") or "") for m in latest)
+    assert any("disk full" in (m.get("content") or "") for m in latest)
+
+
+def test_large_page_feedback_cursors_match_utf8_and_memory():
+    from agent_ecosystem.memory.runner import _page_feedback
+    data = "文😀\t" * 600
+    for page, content_key, cursor, expected in (
+        ({"start": 0, "next_start": len(data.encode()), "complete": True, "content": data,
+          "size": len(data.encode())}, "content", "next_start", lambda text: len(text.encode())),
+        ({"start": 0, "end": len(data), "text": data, "total_chars": len(data), "complete": True},
+         "text", "end", len),
+    ):
+        output = _page_feedback(json.dumps({"result": page}, ensure_ascii=False), 700)
+        returned = json.loads(output)["result"]
+        assert len(output) <= 700
+        assert returned[content_key] and returned[cursor] == expected(returned[content_key])
+        assert not returned["complete"]

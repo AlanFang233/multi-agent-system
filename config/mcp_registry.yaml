@@ -65,6 +65,7 @@ permissions:
     - artifacts:save
     - artifacts:list
     - artifacts:read
+    - artifacts:read_workspace
     - artifacts:info
     - artifacts:check
 
@@ -96,6 +97,7 @@ permissions:
     - artifacts:save_from_sandbox
     - artifacts:list
     - artifacts:read
+    - artifacts:read_workspace
     - artifacts:info
     - artifacts:check
 
@@ -108,5 +110,6 @@ permissions:
     - artifacts:save
     - artifacts:list
     - artifacts:read
+    - artifacts:read_workspace
     - artifacts:info
     - artifacts:check

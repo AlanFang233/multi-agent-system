@@ -25,6 +25,7 @@ ALLOWED_TRANSITIONS: dict[NodeStatus, frozenset[NodeStatus]] = {
     NodeStatus.RUNNING: frozenset(
         {
             NodeStatus.COMPLETED,
+            NodeStatus.PARTIAL,
             NodeStatus.FAILED,
             NodeStatus.BLOCKED,
             NodeStatus.PENDING,          # retry / crash recovery (Phase 3)
@@ -39,6 +40,7 @@ ALLOWED_TRANSITIONS: dict[NodeStatus, frozenset[NodeStatus]] = {
         {NodeStatus.RUNNING, NodeStatus.FAILED, NodeStatus.CANCELLED}
     ),
     NodeStatus.COMPLETED: frozenset(),
+    NodeStatus.PARTIAL: frozenset(),
     NodeStatus.FAILED: frozenset(),
     NodeStatus.CANCELLED: frozenset(),
 }
@@ -64,7 +66,7 @@ def transition_node(
             node.started_at = utc_now()
         node.finished_at = None
         node.error = None
-    elif new_status in (NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELLED):
+    elif new_status in (NodeStatus.COMPLETED, NodeStatus.PARTIAL, NodeStatus.FAILED, NodeStatus.CANCELLED):
         node.finished_at = utc_now()
     elif new_status in (NodeStatus.BLOCKED, NodeStatus.WAITING_INPUT, NodeStatus.PENDING):
         node.finished_at = None

@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 base = ROOT / "artifacts" / "midtest_lightweight_final"
-conn = sqlite3.connect(ROOT / "data" / "orchestration.sqlite")
+conn = sqlite3.connect((ROOT / "data" / "orchestration.sqlite").as_uri() + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 total_ex = 0
 kinds = {}

@@ -57,7 +57,6 @@ def group_env(tmp_path, monkeypatch):
     def use(which: str):
         gid, ws = state[which]
         monkeypatch.setenv("MAS_SANDBOX_ROOT", str(ws))
-        monkeypatch.setenv("MAS_SHARED_ROOT", str(ws))
         return gid, ws
 
     use("g1")
@@ -107,6 +106,24 @@ def test_shared_mount_is_read_only(group_env):
     assert out["success"] is True
     assert "WRITE_BLOCKED" in out["stdout"] and "WRITE_OK" not in out["stdout"]
     assert not (ws / "evil.txt").exists()
+
+
+def test_run_python_keeps_cli_args_separate_from_shared_script(group_env):
+    _, use = group_env
+    _, ws = use("g1")
+    sandbox_id = sbx.create()["sandbox_id"]
+    _host_write(ws, sandbox_id, "cli.py", (
+        "import pathlib,sys\n"
+        "assert sys.argv[1:] == ['--data-file', '/tmp/report.json']\n"
+        "pathlib.Path('/tmp/report.json').write_text('ok')\n"
+        "print(pathlib.Path('/tmp/report.json').read_text())\n"
+    ))
+    out = asyncio.run(sbx.run_python(sandbox_id, "/workspace/" + sandbox_id + "/cli.py",
+                                     arguments=["--data-file", "/tmp/report.json"]))
+    assert out["success"] and out["stdout"].strip() == "ok"
+    assert not (ws / "report.json").exists()
+    with pytest.raises(ValueError):
+        asyncio.run(sbx.run_python(sandbox_id, "cli.py --data-file /tmp/report.json"))
 
 
 def test_group_isolation_between_groups(group_env):
@@ -159,8 +176,10 @@ def test_concurrent_agents_do_not_clobber(group_env):
     b = sbx.create()["sandbox_id"]
     _host_write(ws, a, "pa.py", "print('agent-a')\n")
     _host_write(ws, b, "pb.py", "print('agent-b')\n")
-    ra, rb = asyncio.run(asyncio.gather(
-        sbx.run_python(a, "pa.py"), sbx.run_python(b, "pb.py")))
+    async def run_both():
+        return await asyncio.gather(sbx.run_python(a, "pa.py"), sbx.run_python(b, "pb.py"))
+
+    ra, rb = asyncio.run(run_both())
     assert ra["success"] and rb["success"]
     assert "agent-a" in ra["stdout"] and "agent-b" in rb["stdout"]
 
@@ -183,3 +202,170 @@ def test_artifacts_visible_inside_containers(group_env, monkeypatch):
     out = asyncio.run(sbx.run_python(b, "reader.py"))
     assert out["success"] is True, out["stderr"]
     assert f"LEN {len('# brief\nlong ' * 100)}" in out["stdout"]
+
+# This exercises A2A JSON-RPC and role-specific MCP calls; only model replies
+# and the HTTP transport between the in-process apps are substituted.
+async def test_dev_to_qa_a2a_mcp_docker_workflow(group_env, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+
+    from agent_ecosystem import a2a_delegate, a2a_server
+    from agent_ecosystem.memory.runner import run_tool_loop_with_memory
+    from agent_ecosystem.orchestration.assignment import AgentCapabilityCard
+    from agent_ecosystem.orchestration.group_service import GroupAgent
+    from agent_ecosystem.orchestration.service import WorkflowService
+    from agent_ecosystem.orchestration.sqlite_store import SQLiteWorkflowStore
+    from agent_ecosystem.orchestration.team_builder import write_bundle
+    from agent_ecosystem.tool_registry import ToolRegistry
+    from orchestration_support import FakePlanner
+
+    _, use = group_env
+    gid, workspace = use("g1")
+    dev, qa, lead = (f"{gid}:{name}" for name in ("dev", "qa", "lead"))
+    agents = [
+        GroupAgent(dev, "Developer", "Implement.", ["file_editing"], "coding",
+                   mcp_tools=["sandbox:create", "sandbox:run_python",
+                              "filesystem_code:write_file", "git:git_status"]),
+        GroupAgent(qa, "QA", "Verify.", ["sandbox_execution"], "coding",
+                   mcp_tools=["sandbox:create", "sandbox:run_pytest", "artifacts:read_workspace"]),
+        GroupAgent(lead, "Lead", "Summarize.", ["evidence_synthesis"], "research",
+                   mcp_tools=["filesystem:read_text_file"]),
+    ]
+    runtime = write_bundle(gid, agents, 8100)
+    monkeypatch.setenv("MAS_MCP_REGISTRY", str(runtime / "mcp_registry.yaml"))
+    monkeypatch.delenv("MAS_STRICT_APPROVALS", raising=False)
+    orch = SQLiteWorkflowStore(tmp_path / "workflows.sqlite")
+    monkeypatch.setenv("MAS_ORCHESTRATION_DATABASE", str(orch.path))
+    monkeypatch.setenv("MAS_AGENT_ID", qa)
+    registry = ToolRegistry(runtime / "mcp_registry.yaml")
+    assert not await registry.refresh()
+    with pytest.raises(PermissionError):
+        await registry.call(lead, "sandbox:create", {})
+    with pytest.raises(PermissionError):
+        await registry.call(qa, "filesystem_code:write_file", {"path": "forged.py", "content": "x"})
+
+    # An independent group registry is denied both absolute paths and symlink escapes.
+    other_gid, other_ws = use("g2")
+    other_rt = write_bundle(other_gid, [agents[-1]], 8100)
+    other = ToolRegistry(other_rt / "mcp_registry.yaml")
+    assert not await other.refresh()
+    (other_ws / "outside.txt").write_text("group two")
+    (workspace / "escape.txt").symlink_to(other_ws / "outside.txt")
+    for path in (str(other_ws / "outside.txt"), "../memory.yaml", "escape.txt"):
+        with pytest.raises(ValueError):
+            await registry.call(lead, "filesystem:read_text_file", {"path": path})
+    with pytest.raises(ValueError):
+        await registry.call(dev, "git:git_status", {"repo_path": str(other_ws)})
+    with pytest.raises(ValueError):
+        await other.call(f"{other_gid}:lead", "filesystem:read_text_file",
+                         {"path": str(workspace / "booking.py")})
+
+    created = {}
+
+    def scripted_client(role, prompt):
+        async def model(**kwargs):
+            tools = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
+            calls = []
+
+            def call(tool, **args):
+                fn = next(spec["function"]["name"] for spec in kwargs["tools"]
+                          if spec["function"]["name"].endswith(tool))
+                calls.append(SimpleNamespace(id=f"c{len(tools)}-{len(calls)}",
+                                             function=SimpleNamespace(name=fn,
+                                                                      arguments=json.dumps(args))))
+
+            text = "DELIVERABLE_STATUS: COMPLETED\nBooking tool and QA results are in the workspace."
+            if role == lead:
+                assert "tools" not in kwargs
+            if role in (dev, qa) and not tools:
+                if role == qa:
+                    assert "[WORKSPACE HANDOFFS]" in prompt and '"integrity": "verified"' in prompt
+                call("sandbox_create")
+                text = None
+            elif role == dev and len(tools) == 1:
+                created[dev] = tools[0]["result"]["sandbox_id"]
+                call("filesystem_code_write_file", path="booking.py", content="def available(): return True\n")
+                call("filesystem_code_write_file", path="/workspace/tests/test_booking.py",
+                     content="from booking import available\n\ndef test_available():\n    assert available()\n")
+                text = None
+            elif role == qa and len(tools) == 1:
+                created[qa] = tools[0]["result"]["sandbox_id"]
+                assert created[dev] != created[qa]
+                handoffs = json.loads(prompt.split("[WORKSPACE HANDOFFS]\n", 1)[1].split("\n\n", 1)[0])
+                booking = next(x for x in handoffs if x["path"] == "booking.py")
+                call("artifacts_read_workspace", path=booking["path"], expected_sha256=booking["sha256"])
+                text = None
+            elif role == qa and len(tools) == 2:
+                assert tools[-1]["result"]["content"] == "def available(): return True\n"
+                call("sandbox_run_pytest", sandbox_id=created[qa], target="/workspace/tests/test_booking.py -v")
+                text = None
+            elif role == qa:
+                outcome = tools[-1]["result"]
+                assert outcome["success"] and "1 passed" in outcome["stdout"]
+                text = "QA ran the developer's test in an independent Docker container: 1 passed."
+            elif role == dev:
+                assert all(not t["is_error"] for t in tools)
+                text = "Developed booking.py and test_booking.py."
+            msg = SimpleNamespace(content=text, tool_calls=calls)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=model)))
+
+    async def fake_model_agent(role, prompt, **kw):
+        return await run_tool_loop_with_memory(
+            role=role, prompt=prompt, registry=registry, client=scripted_client(role, prompt),
+            model="fake", task_id=kw["task_id"], parent_task_id=kw["parent_task_id"],
+            max_rounds=kw["max_tool_calls"], extension_rounds=kw["extension_rounds"],
+            summary_only=kw["summary_only"],
+            system_prompt_override=kw["system_prompt_override"], config_path=runtime / "memory.yaml",
+        )
+
+    monkeypatch.setattr(a2a_server, "ask_with_tools", fake_model_agent)
+    monkeypatch.setattr(a2a_server, "get_settings", lambda: SimpleNamespace(
+        openai_api_key="mock", openai_base_url="http://127.0.0.1:1/v1",
+    ))
+    cards = [AgentCapabilityCard(a.agent_id, a.role_name, tuple(a.capabilities),
+                                 f"http://{a.agent_id.split(':')[-1]}.test") for a in agents]
+    apps = {c.url: a2a_server.create_app(c.agent_id, c.url, role_prompt_override="Test role")
+            for c in cards}
+
+    class LocalA2A(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            async with httpx.ASGITransport(app=apps[str(request.url).rstrip("/")]) as transport:
+                return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(a2a_delegate, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=LocalA2A(), **kwargs),
+    ))
+    config = {"memory_database": str(runtime / "agent_memory.sqlite")}
+    plan = [
+        {"key": "build", "description": "Write code and tests", "kind": "coding",
+         "required_capabilities": ["file_editing"], "required_files": ["booking.py", "tests/test_booking.py"]},
+        {"key": "qa", "description": "Execute the developer's tests", "kind": "qa",
+         "required_capabilities": ["sandbox_execution"], "depends_on": ["build"]},
+    ]
+    workflow = await WorkflowService(
+        planner=FakePlanner(plan), config=config, store=orch, agent_cards=cards,
+        provider_kind="mock",
+    ).submit("Deliver tested booking code")
+    assert workflow.status.value == "completed", workflow.model_dump()
+    facts = workflow.metadata["deliverable_validation"]
+    assert facts["issues"] == []
+    assert facts["verification"][0]["checks"][0]["passed"]
+    assert {f["path"] for f in facts["files"]} == {"booking.py", "tests/test_booking.py"}
+
+    # Recreate the sandbox MCP process via the ordinary registry call and read
+    # the same code/test pair again without any host copy.
+    fresh = await registry.call(qa, "sandbox:create", {})
+    outcome = await registry.call(qa, "sandbox:run_pytest", {
+        "sandbox_id": fresh["structured_content"]["sandbox_id"],
+        "target": "/workspace/tests/test_booking.py",
+    })
+    assert outcome["structured_content"]["success"]
+    rejected = await registry.call(qa, "sandbox:run_pytest", {
+        "sandbox_id": fresh["structured_content"]["sandbox_id"],
+        "target": "/workspace/tests/test_booking.py --unrecognized",
+    })
+    assert rejected["is_error"] and "without pytest flags" in str(rejected["content"])

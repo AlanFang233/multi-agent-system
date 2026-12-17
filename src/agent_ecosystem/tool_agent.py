@@ -378,6 +378,9 @@ async def ask_with_tools(
         parent_task_id: str | None = None,
         max_tool_calls: int | None = None,
         extension_rounds: int | None = None,
+        summary_only: bool = False,
+        required_files: tuple[str, ...] = (),
+        node_kind: str = "",
         approval_id: str | None = None,
         clarification_answer: str | None = None,
         system_prompt_override: str | None = None,
@@ -404,33 +407,35 @@ async def ask_with_tools(
     from agent_ecosystem.dynamic_delegation import AgentDelegationRegistry
     from openai import AsyncOpenAI
 
-    mcp_registry = await _shared_mcp_registry(
-        os.environ.get("MAS_MCP_REGISTRY", "config/mcp_registry.yaml")
-    )
+    registry = None
+    if not summary_only:
+        mcp_registry = await _shared_mcp_registry(
+            os.environ.get("MAS_MCP_REGISTRY", "config/mcp_registry.yaml")
+        )
 
-    delegate_registry = AgentDelegationRegistry(
-        mcp_registry,
-        config_path=os.environ.get("MAS_AGENT_REGISTRY", "config/agent_registry.yaml"),
-        route=delegation_route,
-        trace_id=delegation_trace_id,
-    )
+        delegate_registry = AgentDelegationRegistry(
+            mcp_registry,
+            config_path=os.environ.get("MAS_AGENT_REGISTRY", "config/agent_registry.yaml"),
+            route=delegation_route,
+            trace_id=delegation_trace_id,
+        )
 
-    registry = AgentSkillRegistry(
-        delegate_registry,
-        config_path=os.environ.get("MAS_AGENT_SKILLS", "config/agent_skills.yaml"),
-    )
+        registry = AgentSkillRegistry(
+            delegate_registry,
+            config_path=os.environ.get("MAS_AGENT_SKILLS", "config/agent_skills.yaml"),
+        )
 
-    errors = await registry.refresh()
+        errors = await registry.refresh()
     
-    if errors:
-        print(f"[Registry 警告] 以下 Server 不可用: {errors}", file=sys.stderr)
-    # A tool being listed in the permission set does not mean it is callable:
-    # name the authorized-but-unloaded tools explicitly so a missing server is
-    # never silent (Mid_Test MCP-assignment check #7).
-    unavailable = sorted(set(mcp_registry.permissions.get(role, [])) - set(mcp_registry.tools))
-    if unavailable:
-        print(f"[Registry 警告] {role} 已授权但当前不可用的工具: {unavailable} "
-              f"(server 不可用: {errors})", file=sys.stderr, flush=True)
+        if errors:
+            print(f"[Registry 警告] 以下 Server 不可用: {errors}", file=sys.stderr)
+        # A tool being listed in the permission set does not mean it is callable:
+        # name the authorized-but-unloaded tools explicitly so a missing server is
+        # never silent (Mid_Test MCP-assignment check #7).
+        unavailable = sorted(set(mcp_registry.permissions.get(role, [])) - set(mcp_registry.tools))
+        if unavailable:
+            print(f"[Registry 警告] {role} 已授权但当前不可用的工具: {unavailable} "
+                  f"(server 不可用: {errors})", file=sys.stderr, flush=True)
     settings = ModelSettings()
     max_rounds = 12
     if isinstance(max_tool_calls, int) and max_tool_calls > 0:
@@ -439,7 +444,7 @@ async def ask_with_tools(
         max_rounds = max(1, min(max_tool_calls, 20))
     ext_rounds = 0
     if isinstance(extension_rounds, int) and extension_rounds > 0:
-        ext_rounds = min(extension_rounds, 8)
+        ext_rounds = min(extension_rounds, 8, 20 - max_rounds)
     async with AsyncOpenAI(
         api_key=settings.openai_api_key,
         base_url=settings.openai_base_url,
@@ -459,6 +464,9 @@ async def ask_with_tools(
                 force_tool=force_tool,
                 max_rounds=max_rounds,
                 extension_rounds=ext_rounds,
+                summary_only=summary_only,
+                required_files=required_files,
+                node_kind=node_kind,
                 task_id=task_id,
                 parent_task_id=parent_task_id,
                 approval_id=approval_id,

@@ -31,7 +31,7 @@ def c(tag: str, text: str) -> str:
     return f"{C.get(tag,'')}{text}{C['reset']}" if USE_COLOR else text
 
 def icon_status(s: str) -> str:
-    return {"completed": c("green","✓"), "failed": c("red","✗"),
+    return {"completed": c("green","✓"), "partial": c("yellow","◐"), "failed": c("red","✗"),
             "running": c("blue","●"), "waiting_input": c("yellow","⏳"),
             "pending": c("dim","○"), "cancelled": c("red","⊗"),
             }.get(s, s)
@@ -69,12 +69,14 @@ async def cmd_run(goal: str, *, mock: bool = True, follow: bool = True):
 
     result = await _api("POST", "/workflows", {"goal": goal})
     wf_id = result.get("workflow_id", "")
+    if not wf_id:
+        return 1
     print(f"  Workflow ID: {c('cyan', wf_id)}")
     print(f"  Status:      {c('blue', 'submitted')}")
 
     if not follow:
         print(f"\n  Use: {c('cyan', f'python -m agent_ecosystem.cli status {wf_id}')}")
-        return
+        return 0
 
     seen_nodes = set()
     seen_events = 0
@@ -159,9 +161,9 @@ async def cmd_run(goal: str, *, mock: bool = True, follow: bool = True):
                 print(c("dim", f"    → Use: clarify {cid} \"your answer\""))
 
         # ── terminal state ─────────────────────────────────────────────
-        if status in ("completed", "failed", "cancelled"):
+        if status in ("completed", "partial", "failed", "cancelled"):
             print()
-            if status == "completed":
+            if status in ("completed", "partial"):
                 try:
                     r = await _api("GET", f"/workflows/{wf_id}/result")
                     final = r.get("final_result", "")
@@ -172,14 +174,15 @@ async def cmd_run(goal: str, *, mock: bool = True, follow: bool = True):
                         print(c("bold", "  ── End ──"))
                 except Exception:
                     pass
-                print(c("green", f"\n  ✓ Workflow COMPLETED ({len(nodes)} nodes)"))
+                print(c("green" if status == "completed" else "yellow",
+                        f"\n  Workflow {status.upper()} ({len(nodes)} nodes)"))
             elif status == "failed":
                 print(c("red", "\n  ✗ Workflow FAILED"))
                 if error:
                     print(c("red", f"    {error[:300]}"))
             else:
                 print(f"\n  Workflow {status.upper()}")
-            return
+            return 0 if status == "completed" else 1
 
 
 async def cmd_status(wf_id: str):
@@ -277,7 +280,7 @@ async def _stdin_line(prompt: str) -> str:
 
 async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
                    yes: bool = False, auto_approve: bool = False,
-                   stop_group: bool = False):
+                   stop_group: bool = False) -> int:
     """Lite default path demo: plan team -> provision -> submit task -> live follow.
 
     Shows everything the course flow requires in ONE terminal: dynamic agent
@@ -302,9 +305,9 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
         print(c("bold", "\n[1/4] 理解任务并规划团队 (single LLM plan call)..."))
         print(c("dim", f"  team prompt: {team_prompt[:160]}{'...' if len(team_prompt)>160 else ''}"))
         plan = await _api("POST", "/groups/plan", {"prompt": team_prompt}, timeout=600)
-        if "error" in plan:
-            print(c("red", f"  Team planning failed: {plan['error']}"))
-            return
+        if not plan.get("group_id"):
+            print(c("red", f"  Team planning failed: {plan.get('error') or plan.get('detail') or 'no group ID'}"))
+            return 1
         group_id = plan["group_id"]
         spec = plan.get("spec", {})
         print(c("green", f"  ✓ 团队方案: {spec.get('group_name','?')} — {len(spec.get('agents',[]))} 个 Agent  [{elapsed()}]"))
@@ -317,21 +320,21 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
             answer = await _stdin_line(c("yellow", "\n  确认创建并启动这些 Agent? [Y/n] "))
             if answer.lower() in {"n", "no"}:
                 print(c("red", "  已取消。"))
-                return
+                return 1
         prov = await _api("POST", "/groups/provision",
                           {"group_id": group_id, "confirmed": True}, timeout=180)
-        if "error" in prov:
-            print(c("red", f"  Provision failed: {prov['error']}"))
-            return
+        if not prov.get("agents"):
+            print(c("red", f"  Provision failed: {prov.get('error') or prov.get('detail') or 'no active agents'}"))
+            return 1
         print(c("green", f"  ✓ Agent 已启动  [{elapsed()}]"))
         for aid, url in sorted((prov.get("agents") or {}).items()):
             print(f"    {c('cyan','▶')} {aid}  {url}")
         runtime = Path(prov.get("runtime_directory", f"mcp_workspace/sandboxes/{group_id}"))
     else:
         info = await _api("GET", f"/groups/{group_id}")
-        if "error" in info:
-            print(c("red", f"  Unknown group: {info['error']}"))
-            return
+        if not info.get("group_id"):
+            print(c("red", f"  Unknown group: {info.get('error') or info.get('detail') or group_id}"))
+            return 1
         print(c("green", f"\n[1/4] 复用已有 Group: {group_id} ({len(info.get('agents',[]))} agents)"))
         runtime = Path(f"mcp_workspace/sandboxes/{group_id}")
 
@@ -342,13 +345,15 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
     wf_id = sub.get("workflow_id", "")
     if not wf_id:
         print(c("red", f"  Submit failed: {sub}"))
-        return
+        return 1
     print(c("green", f"  ✓ workflow_id = {wf_id}"))
 
     # ── Step 3: live follow ─────────────────────────────────────────
     print(c("bold", f"\n[3/4] 实时执行 (Ctrl-C 中止; 审批/澄清会在本终端交互)  [{elapsed()}]"))
     log_dir = runtime / "logs"
     log_pos: dict[str, int] = {}
+    shown_tools: set[tuple[str, str]] = set()
+    folded_tools: dict[str, int] = {}
     seen_nodes: set[str] = set()
     seen_events: set[int] = set()
     hitl_seen: set[str] = set()
@@ -372,11 +377,15 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
                     log_pos[f.name] = fh.tell()
                 role = f.stem
                 for line in chunk.splitlines():
-                    if any(k in line for k in ("[工具调用]", "[LLM 工具请求]", "[工具已调用]",
-                                                "[HITL", "[重复调用拦截]", "[无进展熔断]",
-                                                "[Memory 任务完成]", "[ShortMemory", "[审批重放]",
-                                                "[A2A 动态委托]", "Traceback", "ERROR")):
-                        print(f"  {c('magenta', role[:14]):<14} {c('dim', line.strip()[:220])}")
+                    if f" task={wf_id}:" not in line or "[工具已调用" not in line:
+                        continue
+                    tool = line.split(" -> ", 1)[-1].split(" task=", 1)[0]
+                    key = (role, tool)
+                    if key in shown_tools:
+                        folded_tools[role] = folded_tools.get(role, 0) + 1
+                    else:
+                        shown_tools.add(key)
+                        print(f"  {c('magenta', role[:14]):<14} {c('dim', tool[:160])}")
             except OSError:
                 pass
 
@@ -384,8 +393,9 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
         await asyncio.sleep(1.2)
         tail_logs()
         snap = await _api("GET", f"/workflows/{wf_id}")
-        if not snap:
-            continue
+        if not snap.get("workflow"):
+            print(c("red", f"  Cannot follow workflow {wf_id}: {snap.get('error', 'missing status')}"))
+            return 1
         wf = snap.get("workflow", {})
         status = wf.get("status", "unknown")
         nodes = snap.get("nodes", [])
@@ -406,15 +416,16 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
                 nid = md.get("node_id", "")
                 if nid not in seen_nodes:
                     seen_nodes.add(nid)
-                    deps = md.get("depends_on", [])
+                    dependency_count = md.get("depends_on_count", len(md.get("depends_on", [])))
                     print(f"  {c('blue','+')} 节点 {c('bold', str(md.get('plan_key','?')))} → "
                           f"{c('cyan', str(md.get('agent','?')).split(':')[-1])}"
-                          f"{c('dim', f'  deps={len(deps)}') if deps else c('green','  (可立即并行)')}")
+                          f"{c('dim', f'  deps={dependency_count}') if dependency_count else c('green','  (可立即并行)')}")
             elif et == "node_dispatched":
                 print(f"  {c('blue','→')} 分派 {md.get('plan_key','?')} ⇒ "
                       f"{str(md.get('agent','?')).split(':')[-1]}  {c('dim', f'[{elapsed()}]')}")
-            elif et == "node_completed":
-                print(f"  {c('green','✓')} 完成 {str(md.get('node_id',''))[:12]}… "
+            elif et in ("node_completed", "node_partial"):
+                label = c("green", "✓ 完成") if et == "node_completed" else c("yellow", "◐ 部分完成")
+                print(f"  {label} {str(md.get('node_id',''))[:12]}… "
                       f"耗时 {md.get('duration_s','?')}s  工具事件 {md.get('tool_events','?')}  "
                       f"证据 {md.get('evidence_refs','?')}  {c('dim', f'[{elapsed()}]')}")
             elif et == "node_failed":
@@ -460,7 +471,7 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
                 await _api("POST", f"/clarifications/{cid}/answer", {"answer": answer})
                 print(c("green", "    → 已回答"))
 
-        if status in ("completed", "failed", "cancelled"):
+        if status in ("completed", "partial", "failed", "cancelled"):
             break
 
     # ── Step 4: result ──────────────────────────────────────────────
@@ -471,7 +482,7 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
     print(f"  status={status}  nodes={metrics.get('total_nodes','?')} "
           f"completed={metrics.get('completed_nodes','?')} a2a_calls={metrics.get('a2a_calls','?')} "
           f"retries={metrics.get('retries','?')}")
-    if status == "completed":
+    if (snap.get("workflow") or {}).get("final_result"):
         r = await _api("GET", f"/workflows/{wf_id}/result")
         final = r.get("final_result", "")
         print(c("bold", "  ── Final Result ──"))
@@ -481,12 +492,15 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
     else:
         print(c("red", f"  error: {(snap.get('workflow') or {}).get('error','')[:400]}"))
     ws = runtime / "workspace"
-    if ws.exists():
-        produced = [str(p.relative_to(ws)) for p in ws.rglob("*") if p.is_file()
-                    and "templates" not in p.parts]
-        print(c("bold", f"\n  产物文件 ({ws}):"))
-        for p in produced[:40]:
-            print(f"    {c('dim','·')} {p}")
+    facts = (snap.get("workflow") or {}).get("metadata", {}).get("deliverable_validation", {})
+    files = [entry["path"] for entry in facts.get("files", [])
+             if entry["integrity"] == "verified"]
+    if files:
+        print(c("bold", f"\n  本次产物 ({ws}):"))
+        for path in files:
+            print(f"    {c('dim','·')} {path}")
+    if folded_tools:
+        print(c("dim", f"  已折叠 {sum(folded_tools.values())} 条重复工具进度。完整日志: {log_dir}"))
     print(c("bold", f"\n  总耗时: {total:.1f}s ({total/60:.1f} min)"))
     if stop_group:
         await _api("DELETE", f"/groups/{group_id}")
@@ -494,6 +508,7 @@ async def cmd_demo(*, team_prompt: str, goal: str, group_id: str | None = None,
     else:
         print(c("dim", f"  group {group_id} 仍在运行（Task 2 可复用上下文）; 停止: "
                        f"python -m agent_ecosystem.cli group-stop {group_id}"))
+    return 0 if status == "completed" else 1
 
 
 async def _cmd_groups():
@@ -566,7 +581,7 @@ def main():
     asyncio.set_event_loop(loop)
 
     if args.cmd == "run":
-        loop.run_until_complete(cmd_run(args.goal, mock=not args.live, follow=args.follow))
+        raise SystemExit(loop.run_until_complete(cmd_run(args.goal, mock=not args.live, follow=args.follow)))
     elif args.cmd == "status":
         loop.run_until_complete(cmd_status(args.workflow_id))
     elif args.cmd == "approvals":
@@ -600,11 +615,11 @@ def main():
             p.error("demo needs --team/--team-file (or --group to reuse a team)")
         if not goal:
             p.error("demo needs --task/--task-file")
-        loop.run_until_complete(cmd_demo(
+        raise SystemExit(loop.run_until_complete(cmd_demo(
             team_prompt=team_prompt, goal=goal, group_id=args.group,
             yes=args.yes, auto_approve=args.auto_approve,
             stop_group=args.stop_group,
-        ))
+        )))
     else:
         p.print_help()
 

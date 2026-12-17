@@ -26,22 +26,26 @@ node_budgets:
   implementation: 16
   build: 16
   verification: 14
-  research: 12
-  analysis: 12
-  documentation: 12
-  writing: 12
-  authoring: 12
-  production: 10
-  deliverable: 10
+  research: 8
+  deep_research: 12
+  analysis: 10
+  documentation: 14
+  writing: 14
+  authoring: 14
+  production: 12
+  deliverable: 12
   design: 8
-  release: 10
+  release: 14
   synthesis: 10
 node_budget_extensions:   # ONE bounded extension, granted only if the node
   implementation: 4       # was still making real progress when budget ended
   build: 4
-  research: 4
+  research: 0
+  deep_research: 2
   writing: 4
   documentation: 4
+  authoring: 4
+  release: 2
   verification: 2
   analysis: 2
   synthesis: 2

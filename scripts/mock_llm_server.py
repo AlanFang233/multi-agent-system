@@ -379,8 +379,9 @@ def _wf_text(role_label: str, messages: list[dict]) -> dict:
     if "[SYNTHESIS]" in prompt:
         match = re.search(r"\[DEPENDENCY RESULTS\].*?(?=\n\n\[|$)", prompt, re.S)
         dep_text = match.group(0)[:2500] if match else "（无上游结果）"
+        marker = "DELIVERABLE_STATUS: COMPLETED\n" if "[DELIVERABLE CHECK]" in prompt else ""
         return _completion(
-            f"[Mock-Synthesis/{role_label}] 综合报告（MOCK LLM 编排，下游结果为真实产生）\n"
+            f"{marker}[Mock-Synthesis/{role_label}] 综合报告（MOCK LLM 编排，下游结果为真实产生）\n"
             f"{dep_text}\n"
             "结论：各节点结果已整合；未在上述材料中出现的内容一律未声称。"
         )

@@ -83,3 +83,11 @@ Thumbs.db
 
 # Teacher course material: local provenance only, never committed
 artifacts/mid_test_local/teacher_source/
+
+# Local Mid_Test runtime snapshots. Selected verification summaries are tracked explicitly.
+artifacts/final_real_acceptance/
+artifacts/local_full_midtest_*/
+artifacts/local_midtest_*/
+artifacts/local_remaining_*/
+artifacts/demo_archive_*/
+demo_results/word_qa/

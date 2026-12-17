@@ -24,6 +24,8 @@ from jsonschema import validate
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
+from agent_ecosystem.workspace import confined_path, group_path
+
 
 def _expand(value: Any) -> str:
     """Expand ``$VAR``/``${VAR}`` and ``~`` in stdio command/args so the registry
@@ -44,6 +46,8 @@ class ToolRegistry:
     def __init__(self, config_path: str | Path = "config/mcp_registry.yaml"):
         config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
         self.servers: dict[str, dict[str, Any]] = config.get("servers", {})
+        if "artifacts" in self.servers and not self.servers["artifacts"].get("env", {}).get("MAS_ARTIFACTS_ROOT"):
+            del self.servers["artifacts"]
         self.permissions: dict[str, list[str]] = config.get("permissions", {})
         self.tools: dict[str, ToolRecord] = {}
         self.server_errors: dict[str, str] = {}
@@ -53,11 +57,14 @@ class ToolRegistry:
         if cfg.get("transport") == "http":
             return Client(cfg["url"])
         if cfg.get("transport") == "stdio":
+            env = cfg.get("env")
+            if server_id == "artifacts" and "MAS_AGENT_ID" in os.environ:
+                env = {**(env or {}), "MAS_AGENT_ID": os.environ["MAS_AGENT_ID"]}
             return Client(
                 StdioServerParameters(
                     command=_expand(cfg["command"]),
                     args=[_expand(a) for a in cfg.get("args", [])],
-                    env=cfg.get("env"),
+                    env=env,
                 )
             )
         raise ValueError(f"Invalid transport for {server_id}: {cfg.get('transport')!r}")
@@ -125,6 +132,24 @@ class ToolRegistry:
         if record is None:
             raise KeyError(f"Tool not discovered: {tool_id} (call refresh first)")
         validate(instance=arguments, schema=record.input_schema)
+        if record.server_id in {"filesystem", "filesystem_code"}:
+            root = self.servers[record.server_id].get("env", {}).get("MAS_FILESYSTEM_ROOT")
+            if root:
+                workspace = Path(root)
+                if "path" in arguments:
+                    target = group_path(workspace, arguments["path"])
+                    arguments = {**arguments, "path": str(target)}
+                    if tool_id == "filesystem_code:write_file":
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                elif "paths" in arguments:
+                    arguments = {**arguments, "paths": [
+                        str(group_path(workspace, path)) for path in arguments["paths"]
+                    ]}
+        if record.server_id == "git":
+            root = self.servers["git"].get("env", {}).get("MAS_GROUP_GIT_ROOT")
+            if root and "repo_path" in arguments:
+                repo = confined_path(Path(root), arguments["repo_path"])
+                arguments = {**arguments, "repo_path": str(repo)}
         async with self._client(record.server_id) as client:
             result = await client.call_tool(record.name, arguments)
         return {

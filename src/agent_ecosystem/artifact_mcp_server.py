@@ -1,241 +1,252 @@
-"""Group-scoped Artifact Handoff MCP server (trusted, single-user).
-
-Solves the long-text / cross-agent handoff problem without widening any
-filesystem permission: every agent role (including read-only research
-profiles) may publish deliverables into the group's shared
-``<group workspace>/artifacts/`` directory through this server, and every
-agent may read them back in segments with SHA-256 integrity verification.
-
-Security model:
-- the artifacts root comes from MAS_ARTIFACTS_ROOT (set per group by
-  team_builder.write_bundle) and must be a real directory; names are
-  sanitized to a flat, traversal-free filename space;
-- content size is capped; nothing outside the artifacts root is ever written;
-- the manifest is append-only JSONL (O_APPEND atomicity), so concurrently
-  running agent processes cannot lose each other's entries;
-- ``check`` re-hashes every published file so silent corruption or truncation
-  is detected instead of passed downstream.
-
-Tools: save, save_from_sandbox, list, info, read, check.
-"""
+"""Thin Group Workspace MCP tools for publishing and reading text handoffs."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
-import shutil
+import stat
 import time
 import uuid
+from contextlib import contextmanager
+from typing import Any
 from pathlib import Path
 
 from mcp.server import MCPServer
 
-mcp = MCPServer("Group Artifact Handoff")
+from agent_ecosystem.workspace import (
+    MAX_ARTIFACT_BYTES as MAX_BYTES, WorkspaceInputError, confined_path, group_path, read_bytes,
+)
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
-MAX_BYTES = 2 * 1024 * 1024          # per artifact
-MAX_READ_CHUNK = 200_000             # per read() call (segmented reads allowed)
-SANDBOX_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+mcp = MCPServer("Group Workspace Handoff")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}\Z")
+SANDBOX_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+MAX_READ_CHUNK = 200_000
 
 
 def _root() -> Path:
-    configured = os.environ.get("MAS_ARTIFACTS_ROOT")
-    if not configured:
-        raise ValueError("MAS_ARTIFACTS_ROOT is not configured for this agent")
-    root = Path(configured)
-    if not root.is_absolute() or root.resolve() != root:
-        raise ValueError("Artifacts root must be absolute and not symlinked")
-    root.mkdir(parents=True, exist_ok=True)
+    root = Path(os.environ.get("MAS_ARTIFACTS_ROOT", ""))
+    if not root.is_absolute() or root.resolve() != root or root.name != "artifacts":
+        raise WorkspaceInputError("Invalid group artifacts root")
+    root.mkdir(exist_ok=True)
     return root
 
 
-def _manifest_path(root: Path) -> Path:
-    return root / "manifest.jsonl"
-
-
-def _producer() -> str:
-    return os.environ.get("MAS_AGENT_ID", "unknown-agent")
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _validate_name(name: str) -> str:
-    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
-        raise ValueError(
-            "Invalid artifact name: use a flat filename of letters, digits, "
-            "dot, dash or underscore (no paths, no '..')")
-    if name == "manifest.jsonl":
-        raise ValueError("manifest.jsonl is reserved")
+    parts = name.split("/")
+    if len(name) > 240 or any(not NAME_RE.fullmatch(part) or part == "manifest.jsonl"
+                             for part in parts):
+        raise WorkspaceInputError("Use a filename or nested path relative to artifacts/, without traversal")
     return name
 
 
-def _append_manifest(root: Path, entry: dict) -> None:
-    line = json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n"
-    with open(_manifest_path(root), "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
+@contextmanager
+def _manifest(root: Path, *, write: bool = False):
+    path = confined_path(root, "manifest.jsonl")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags | (os.O_RDWR | os.O_CREAT | os.O_APPEND if write else os.O_RDONLY),
+                     0o644)
+    except FileNotFoundError:
+        if write:
+            raise
+        yield None
+        return
+    with os.fdopen(fd, "a+" if write else "r", encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise WorkspaceInputError("Expected a regular artifact manifest")
+        fcntl.flock(stream, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        stream.seek(0)
+        yield stream
 
 
-def _read_manifest(root: Path) -> dict[str, dict]:
-    """Last entry per name wins (append-only log)."""
-    out: dict[str, dict] = {}
-    path = _manifest_path(root)
-    if not path.exists():
-        return out
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+def _entries(stream) -> dict[str, dict]:
+    entries = {}
+    for line in stream or ():
+        entry = json.loads(line)
+        entries[_validate_name(entry["name"])] = entry
+    return entries
+
+
+def _publish(name: str, data: bytes, kind: str, source: str) -> dict[str, Any]:
+    if len(data) > MAX_BYTES:
+        raise WorkspaceInputError(f"Artifact exceeds {MAX_BYTES} bytes")
+    root = _root()
+    name = _validate_name(name.removeprefix("artifacts/"))
+    target = confined_path(root, name)
+    entry = {"name": name, "path": str(target), "size": len(data),
+             "sha256": hashlib.sha256(data).hexdigest(), "kind": kind, "source": source,
+             "produced_by": os.environ.get("MAS_AGENT_ID", "unknown-agent"),
+             "created_at": time.time(), "id": uuid.uuid4().hex}
+    temporary = root / f".{entry['id']}.part"
+    with _manifest(root, write=True) as stream:
         try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        name = entry.get("name")
-        if isinstance(name, str):
-            out[name] = entry
-    return out
-
-
-def _record(root: Path, name: str, kind: str, source: str) -> dict:
-    path = root / name
-    entry = {
-        "name": name,
-        "kind": kind,
-        "size": path.stat().st_size,
-        "sha256": _sha256_file(path),
-        "produced_by": _producer(),
-        "source": source,
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "id": uuid.uuid4().hex,
-    }
-    _append_manifest(root, entry)
+            previous = _entries(stream).get(name)
+            if previous and target.exists():
+                current = read_bytes(target, MAX_BYTES)
+                if hashlib.sha256(current).hexdigest() != previous["sha256"]:
+                    raise WorkspaceInputError("Published artifact version changed before update")
+                fragment = data.decode("utf-8", errors="replace").strip()
+                unfinished = bool(re.search(
+                    r"(?i)\b(?:placeholder|todo|draft\s+in\s+progress|"
+                    r"reading\s+in\s+progress|retrieval\s+in\s+progress|"
+                    r"being\s+finalized|pending\s+verification|skeleton|"
+                    r"save\s+(?:later|deferred))\b", fragment
+                )) or bool(re.fullmatch(r"(?s)\s*#{1,6}\s+[^\n]+\s*", fragment))
+                if (target.suffix.lower() in {".md", ".html"} and len(current) >= 512
+                        and len(data) < min(320, len(current) // 5) and unfinished):
+                    raise WorkspaceInputError(
+                        "Refusing to replace a complete artifact with a short fragment; "
+                        "write a complete revised document"
+                    )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with temporary.open("xb") as output:
+                output.write(data)
+            os.replace(temporary, target)
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError as exc:
+            raise WorkspaceInputError(f"Cannot save {name!r}: {exc.strerror}") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
     return entry
 
 
-@mcp.tool()
-def save(name: str, content: str, kind: str = "report") -> dict:
-    """Publish a text deliverable (report, guide, analysis) into the group's
-    shared artifacts directory. Returns path, size and SHA-256."""
+@mcp.tool(structured_output=True)
+def save(name: str, content: str, kind: str = "report") -> dict[str, Any]:
+    """Write a complete UTF-8 document. name is relative to artifacts/ (e.g. evidence/sources.md).
+    Parent directories are created; returns the saved path, size and SHA-256."""
+    return _publish(name, content.encode("utf-8"), kind, "save")
+
+
+@mcp.tool(structured_output=True)
+def save_from_sandbox(sandbox_id: str, path: str, name: str, kind: str = "code") -> dict[str, Any]:
+    """Publish a byte-exact copy when a named deliverable requires a separate copy."""
+    if not SANDBOX_ID_RE.fullmatch(sandbox_id):
+        raise WorkspaceInputError("sandbox_id must be a 32-hex id from sandbox:create")
+    if Path(path).is_absolute():
+        raise WorkspaceInputError("Expected a sandbox-relative path")
+    source = confined_path(_root().parent / sandbox_id, path)
+    try:
+        data = read_bytes(source, MAX_BYTES)
+    except OSError as exc:
+        raise WorkspaceInputError(f"Unable to read sandbox file: {path}") from exc
+    return _publish(name, data, kind, f"{sandbox_id}/{path}")
+
+
+@mcp.tool(structured_output=True)
+def list() -> dict[str, Any]:
+    """List published artifacts and whether their files exist."""
     root = _root()
-    name = _validate_name(name)
-    data = content.encode("utf-8")
-    if len(data) > MAX_BYTES:
-        raise ValueError(f"Artifact exceeds {MAX_BYTES} bytes; split it or save from a sandbox file")
-    target = root / name
-    tmp = root / f".{name}.part-{uuid.uuid4().hex}"
-    tmp.write_bytes(data)
-    os.replace(tmp, target)
-    entry = _record(root, name, kind, "save")
-    return {"name": name, "path": str(target), "size": entry["size"],
-            "sha256": entry["sha256"], "manifest": "appended"}
+    with _manifest(root) as stream:
+        entries = [{**entry, "present": confined_path(root, name).is_file()}
+                   for name, entry in sorted(_entries(stream).items())]
+    return {"artifacts_root": str(root), "count": len(entries), "artifacts": entries}
 
 
-@mcp.tool()
-def save_from_sandbox(sandbox_id: str, path: str, name: str, kind: str = "code") -> dict:
-    """Publish an existing file from one Docker sandbox workspace into the
-    shared artifacts directory (byte-exact copy, hashed)."""
+def _read(root: Path, name: str) -> bytes:
+    try:
+        return read_bytes(confined_path(root, name), MAX_BYTES)
+    except OSError as exc:
+        raise WorkspaceInputError(f"Unable to read workspace file: {name}") from exc
+
+
+@mcp.tool(structured_output=True)
+def info(name: str) -> dict[str, Any]:
+    """Check one published artifact's live size and SHA-256 against its manifest."""
     root = _root()
-    name = _validate_name(name)
-    if not SANDBOX_ID_RE.fullmatch(sandbox_id or ""):
-        raise ValueError("sandbox_id must be a 32-hex id from sandbox:create")
-    base = root.parent  # group workspace root (artifacts live in <ws>/artifacts)
-    src = base / sandbox_id / path
-    if not isinstance(path, str) or not path or path.startswith(("/", "\\")) \
-            or ".." in Path(path).parts:
-        raise ValueError("path must be relative without traversal")
-    if not src.is_file():
-        raise ValueError(f"Source file does not exist in sandbox: {path}")
-    if src.stat().st_size > MAX_BYTES:
-        raise ValueError(f"Source exceeds {MAX_BYTES} bytes")
-    shutil.copyfile(src, root / name)
-    entry = _record(root, name, kind, f"sandbox:{sandbox_id}/{path}")
-    return {"name": name, "path": str(root / name), "size": entry["size"],
-            "sha256": entry["sha256"], "source_sandbox": sandbox_id}
+    name = _validate_name(name.removeprefix("artifacts/"))
+    with _manifest(root) as stream:
+        entry = _entries(stream).get(name)
+        data = _read(root, name)
+    live = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    return {"name": name, "path": str(root / name), "live": live, "manifest": entry,
+            "integrity_ok": entry is not None and all(entry.get(k) == v for k, v in live.items()),
+            "in_manifest": entry is not None}
 
 
-@mcp.tool()
-def list() -> dict:
-    """List published artifacts with manifest metadata and presence flags."""
+def _matches_hash(expected: str, actual: str) -> bool:
+    # Full hashes are always emitted in machine handoffs; accept an explicit
+    # stable prefix copied from a human-readable receipt without dropping the pin.
+    return bool(re.fullmatch(r"[0-9a-fA-F]{12,64}", expected)) and actual.startswith(expected.lower())
+
+
+def _segment(data: bytes, start: int, length: int, expected_sha256: str) -> dict[str, Any]:
+    digest = hashlib.sha256(data).hexdigest()
+    if not _matches_hash(expected_sha256, digest):
+        raise WorkspaceInputError("Workspace file changed or is truncated (SHA-256 mismatch)")
+    if not 0 <= start <= len(data) or length < 1:
+        raise WorkspaceInputError("Invalid byte offset or length")
+    if start < len(data) and data[start] & 0xC0 == 0x80:
+        raise WorkspaceInputError("Start must be a UTF-8 character boundary; use next_start")
+    end = min(start + min(length, MAX_READ_CHUNK), len(data))
+    while end < len(data) and data[end] & 0xC0 == 0x80:
+        end += 1
+    return {"size": len(data), "start": start, "length": end - start,
+            "next_start": end, "complete": end == len(data), "sha256": digest,
+            "content": data[start:end].decode("utf-8")}
+
+
+@mcp.tool(structured_output=True)
+def read(name: str, start: int = 0, length: int = 2500,
+         expected_sha256: str | None = None) -> dict[str, Any]:
+    """Read a verified UTF-8 segment. Pass next_start and the original SHA-256 for subsequent reads."""
     root = _root()
-    entries = _read_manifest(root)
-    out = []
-    for name, e in sorted(entries.items()):
-        present = (root / name).is_file()
-        out.append({**e, "present": present})
-    return {"artifacts_root": str(root), "count": len(out), "artifacts": out}
+    name = _validate_name(name.removeprefix("artifacts/"))
+    with _manifest(root) as stream:
+        entry = _entries(stream).get(name)
+        if entry is None:
+            raise WorkspaceInputError(f"No published artifact: {name}")
+        data = _read(root, name)
+    if len(data) != entry["size"]:
+        raise WorkspaceInputError("Artifact size differs from manifest")
+    if expected_sha256 is not None and not _matches_hash(expected_sha256, entry["sha256"]):
+        raise WorkspaceInputError(
+            f"Published artifact version changed since the handoff; current SHA-256 is {entry['sha256']}. "
+            "Use artifacts:info to confirm the revision before reading."
+        )
+    return {"name": name, **_segment(data, start, length, entry["sha256"])}
 
 
-@mcp.tool()
-def info(name: str) -> dict:
-    """Metadata + live SHA-256/size and integrity verdict for one artifact."""
+@mcp.tool(structured_output=True)
+def read_workspace(path: str, expected_sha256: str, start: int = 0, length: int = 2500) -> dict[str, Any]:
+    """Read a UTF-8 segment of a group workspace file using its handoff SHA-256 and next_start."""
+    root = _root().parent
+    relative = group_path(root, path).relative_to(root).as_posix()
+    try:
+        data = _read(root, relative)
+    except WorkspaceInputError as original:
+        # An Artifact receipt's name omits artifacts/. Resolve that spelling
+        # only when the workspace spelling has no file, and verify the same hash.
+        if (root / relative).exists() or relative.startswith("artifacts/"):
+            raise
+        relative = f"artifacts/{relative}"
+        try:
+            data = _read(root, relative)
+        except WorkspaceInputError:
+            raise original
+    return {"path": relative, **_segment(data, start, length, expected_sha256)}
+
+
+@mcp.tool(structured_output=True)
+def check() -> dict[str, Any]:
+    """Check the live integrity of every current manifest entry."""
     root = _root()
-    name = _validate_name(name)
-    entry = _read_manifest(root).get(name)
-    path = root / name
-    if not path.is_file():
-        raise ValueError(f"Artifact missing from disk: {name}")
-    live = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
-    verdict = entry is None
-    return {
-        "name": name, "path": str(path), "live": live,
-        "manifest": entry,
-        "integrity_ok": (entry is not None and entry.get("sha256") == live["sha256"]
-                         and entry.get("size") == live["size"]),
-        "in_manifest": not verdict,
-    }
-
-
-@mcp.tool()
-def read(name: str, start: int = 0, length: int = 20000) -> dict:
-    """Read an artifact in segments (text). Returns chunk + next_start so
-    long deliverables can be paged without truncation."""
-    root = _root()
-    name = _validate_name(name)
-    path = root / name
-    if not path.is_file():
-        raise ValueError(f"Artifact missing from disk: {name}")
-    if not isinstance(start, int) or start < 0:
-        raise ValueError("start must be a non-negative integer")
-    length = min(length if isinstance(length, int) and length > 0 else 20000,
-                 MAX_READ_CHUNK)
-    data = path.read_bytes()
-    chunk = data[start:start + length].decode("utf-8", errors="replace")
-    next_start = start + len(data[start:start + length])
-    return {
-        "name": name, "size": len(data), "start": start, "length": len(chunk),
-        "complete": next_start >= len(data), "next_start": next_start,
-        "sha256": _sha256_file(path), "content": chunk,
-    }
-
-
-@mcp.tool()
-def check() -> dict:
-    """Verify every manifest entry still exists on disk with matching size and
-    SHA-256. Used by synthesis/verification nodes before declaring success."""
-    root = _root()
-    entries = _read_manifest(root)
     ok, bad, missing = [], [], []
-    for name, e in entries.items():
-        path = root / name
-        if not path.is_file():
-            missing.append({"name": name, "manifest": e})
-            continue
-        live_size = path.stat().st_size
-        live_sha = _sha256_file(path)
-        if live_size == e.get("size") and live_sha == e.get("sha256"):
-            ok.append({"name": name, "sha256": live_sha, "size": live_size})
-        else:
-            bad.append({"name": name, "manifest_sha": e.get("sha256"),
-                        "live_sha": live_sha, "manifest_size": e.get("size"),
-                        "live_size": live_size})
+    with _manifest(root) as stream:
+        for name, entry in _entries(stream).items():
+            try:
+                data = _read(root, name)
+            except ValueError:
+                missing.append({"name": name, "manifest": entry})
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if digest == entry["sha256"] and len(data) == entry["size"]:
+                ok.append(name)
+            else:
+                bad.append({"name": name, "live_sha": digest, "live_size": len(data)})
     return {"verified": len(ok), "corrupted": bad, "missing": missing,
             "integrity_ok": not bad and not missing}
 

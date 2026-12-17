@@ -202,7 +202,7 @@ async def main() -> int:
                                              "agent": n.get("assigned_agent"),
                                              "from": old, "to": n["status"]})
             st = snap["workflow"]["status"]
-            if st in ("completed", "failed", "cancelled"):
+            if st in ("completed", "partial", "failed", "cancelled"):
                 break
             # HITL approvals — operator decides (approve), logging every gate
             pend = (await c.get(f"{COORD}/approvals",

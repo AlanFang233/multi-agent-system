@@ -272,3 +272,71 @@ def test_capability_profile_mismatch_raises(root):
     p["agents"][0]["mcp_tools"] = ["calculator:add"]
     with pytest.raises(ValueError, match="cannot provide"):
         teams.validate_policy(teams.TeamSpec.model_validate(p), root)
+
+
+
+@pytest.mark.parametrize("case", (1, 2, 3, "unknown"))
+async def test_demo_plans_real_teacher_and_unknown_role_teams(root, case):
+    evidence = teams.ROOT / "artifacts"
+    if isinstance(case, int):
+        prompt_file = next((evidence / "mid_test_local/teacher_source").glob(
+            f"scenario_{case}*/01_role_initialization.md"))
+        prompt = prompt_file.read_text()
+        spec = json.loads((evidence / "midtest_lightweight_final" / f"scenario_{case}"
+                           / "group_proposal.json").read_text())["spec"]
+        if case == 3:
+            first = spec["agents"][0]
+            first.update(tool_profile="analysis",
+                         capabilities=["evidence_synthesis", "statistics", "documentation_research"],
+                         mcp_tools=["calculator:add", "fetch:fetch"])
+    else:
+        prompt = "Create 2 agents: Archive Curator preserves evidence, Route Cartographer writes field guides."
+        spec = proposal()
+        spec["agents"][0].update(role_name="Archive Curator", agent_id="archive-curator")
+        spec["agents"][1].update(role_name="Route Cartographer", agent_id="route-cartographer",
+                                 capabilities=["writing"], tool_profile="analysis", mcp_tools=[])
+    client = FakeLLMClient([{"arguments": json.dumps(spec)}])
+    planned = await teams.plan_team(prompt, client, "fake", root)
+    validated = teams.TeamSpec.model_validate(planned["spec"])
+    agents = [GroupAgent(**data) for data in teams.agent_definitions(validated, root)]
+    bundle = teams.write_bundle(planned["group_id"], agents, 8100, root)
+    config = yaml.safe_load((bundle / "mcp_registry.yaml").read_text())
+    assert len(client.calls) == 1 and len(agents) == spec["agent_count"]
+    assert [a.role_name for a in agents] == [a["role_name"] for a in spec["agents"]]
+    profiles = teams.catalog(root)["tool_profiles"]
+    for agent in agents:
+        assert agent.skills
+        grants = config["permissions"][f"{planned['group_id']}:{agent.agent_id}"]
+        assert set(grants) <= set(profiles[agent.tool_profile])
+    if isinstance(case, int):
+        for block in prompt.split("\x60\x60\x60text\n")[1:]:
+            text = block.split("\n\x60\x60\x60", 1)[0]
+            assert any(text in agent.role_prompt for agent in agents)
+    if case == 3:
+        assert agents[0].tool_profile == "analysis"
+        assert "documentation_research" not in agents[0].capabilities
+        assert "documentation_research" in agents[1].capabilities
+        assert "calculator:add" in agents[0].mcp_tools
+    if case == "unknown":
+        assert "artifacts:save" in agents[1].mcp_tools
+
+
+async def test_generated_optional_off_profile_tool_is_pruned_before_provision(root):
+    candidate = proposal()
+    candidate["agents"][0]["mcp_tools"].append("sandbox:run_pytest")
+    client = FakeLLMClient([{"arguments": json.dumps(candidate)}])
+    result = await teams.plan_team("Create 2 agents: Lead and Developer.", client, "fake", root)
+    lead = result["spec"]["agents"][0]
+    assert lead["tool_profile"] == "research"
+    assert "sandbox:run_pytest" not in lead["mcp_tools"]
+    assert len(client.calls) == 1
+
+
+async def test_provider_skill_commentary_cannot_break_or_extend_bundle(root):
+    candidate = proposal()
+    candidate["agents"][0]["skills"][0]["instructions_note"] = "Model commentary"
+    client = FakeLLMClient([{"arguments": json.dumps(candidate)}])
+    result = await teams.plan_team("Create 2 agents: Lead and Developer.", client, "fake", root)
+    skill = result["spec"]["agents"][0]["skills"][0]
+    assert set(skill) == {"name", "description", "instructions"}
+    assert len(client.calls) == 1

@@ -62,7 +62,7 @@ async def poll(client, wf, timeout, auto=None):
     while time.monotonic() < deadline:
         s = (await client.get(f"{COORD}/workflows/{wf}")).json()
         st = s["workflow"]["status"]
-        if st in ("completed", "failed", "cancelled"):
+        if st in ("completed", "partial", "failed", "cancelled"):
             return s, decided
         if auto:
             pend = (await client.get(f"{COORD}/approvals",

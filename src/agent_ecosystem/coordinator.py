@@ -11,11 +11,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 class GoalRequest(BaseModel):
@@ -131,7 +134,7 @@ function statusBadge(s){let c=s==="completed"?"ok":s==="failed"?"fail":s==="runn
 function escapeHtml(value){return String(value).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function refresh(){
   document.getElementById("modeBanner").innerText="Model mode is determined by server configuration. Tool execution is real.";
-  let w=await api("/workflows?limit=20");let h="";(w||[]).forEach(wf=>{h+=`<div class="card"><b>${wf.workflow_id.slice(0,18)}…</b> ${statusBadge(wf.status)}<div style="font-size:.82em;color:#555;margin:2px 0">${wf.goal.slice(0,100)}</div><button onclick="showDetail('${wf.workflow_id}')">🔍 Detail</button> <button onclick="act('${wf.workflow_id}','pause')">⏸</button> <button onclick="act('${wf.workflow_id}','resume')">▶</button> <button class="danger" onclick="act('${wf.workflow_id}','cancel')">✕</button>${wf.status==='completed'?' <button onclick="act(\''+wf.workflow_id+'\',\'result\')">📄</button>':''}${wf.error?`<br><small style="color:red">${wf.error.slice(0,150)}</small>`:''}</div>`;if(wf.workflow_id===S){(async()=>{let d=await api("/workflows/"+wf.workflow_id);let nodes=d.nodes||[],roots=nodes.filter(n=>!(n.dependencies||[]).length);let tree=roots.map(r=>'<div class="dag"><div class="dag-node"><span class="key">📌 '+(r.plan_key||r.node_id.slice(0,10))+'</span>'+statusBadge(r.status)+'<span>🤖 '+(r.assigned_agent||"—")+'</span>'+(r.kind==="synthesis"?'<span>🔗SYNTHESIS</span>':'')+'</div>'+dagTree(nodes,r.node_id)+'</div>').join("");let ev=(d.events||[]).slice(-8).map(e=>'<div style="font-size:.75em;color:#888">'+e.event_type+'</div>').join("");let res=wf.status==="completed"&&d.workflow.final_result?'<pre class="final-result">'+escapeHtml(d.workflow.final_result)+'</pre>':'';document.getElementById("detailPanel").innerHTML='<div class="card"><b>DAG</b><div style="max-height:350px;overflow-y:auto">'+(tree||"(no nodes)")+'</div>'+res+'<details><summary>Events</summary>'+ev+'</details></div>';})();}});document.getElementById("workflows").innerHTML=h||"(none)";
+  let w=await api("/workflows?limit=20");let h="";(w||[]).forEach(wf=>{h+=`<div class="card"><b>${wf.workflow_id.slice(0,18)}…</b> ${statusBadge(wf.status)}<div style="font-size:.82em;color:#555;margin:2px 0">${wf.goal.slice(0,100)}</div><button onclick="showDetail('${wf.workflow_id}')">🔍 Detail</button> <button onclick="act('${wf.workflow_id}','pause')">⏸</button> <button onclick="act('${wf.workflow_id}','resume')">▶</button> <button class="danger" onclick="act('${wf.workflow_id}','cancel')">✕</button>${['completed','partial','failed'].includes(wf.status)?' <button onclick="act(\''+wf.workflow_id+'\',\'result\')">📄</button>':''}${wf.error?`<br><small style="color:red">${wf.error.slice(0,150)}</small>`:''}</div>`;if(wf.workflow_id===S){(async()=>{let d=await api("/workflows/"+wf.workflow_id);let nodes=d.nodes||[],roots=nodes.filter(n=>!(n.dependencies||[]).length);let tree=roots.map(r=>'<div class="dag"><div class="dag-node"><span class="key">📌 '+(r.plan_key||r.node_id.slice(0,10))+'</span>'+statusBadge(r.status)+'<span>🤖 '+(r.assigned_agent||"—")+'</span>'+(r.kind==="synthesis"?'<span>🔗SYNTHESIS</span>':'')+'</div>'+dagTree(nodes,r.node_id)+'</div>').join("");let ev=(d.events||[]).slice(-8).map(e=>'<div style="font-size:.75em;color:#888">'+e.event_type+'</div>').join("");let res=d.workflow.final_result?'<pre class="final-result">'+escapeHtml(d.workflow.final_result)+'</pre>':'';document.getElementById("detailPanel").innerHTML='<div class="card"><b>DAG</b><div style="max-height:350px;overflow-y:auto">'+(tree||"(no nodes)")+'</div>'+res+'<details><summary>Events</summary>'+ev+'</details></div>';})();}});document.getElementById("workflows").innerHTML=h||"(none)";
   let a=await api("/approvals?status=pending");let ah="";(a||[]).forEach(r=>{ah+=`<div class="card"><b>${r.tool_id}</b> <span class="badge warn">${r.risk_level}</span><pre>${r.summary.slice(0,250)}</pre><button class="ok" onclick="decide('${r.approval_id}','approve')">✓ Approve</button> <button class="danger" onclick="decide('${r.approval_id}','reject')">✕ Reject</button></div>`;});document.getElementById("approvals").innerHTML=ah||"(none)";
   let c=await api("/clarifications?status=open");let ch="";(c||[]).forEach(r=>{ch+=`<div class="card"><b>Q:</b> ${r.question}<br><input id="ans_${r.clarification_id}" size="35"><button onclick="answerClarify('${r.clarification_id}')">Answer</button></div>`;});document.getElementById("clarifications").innerHTML=ch||"(none)";}
 api("/coordinator/templates").then(r=>{document.getElementById("templatePreview").textContent=JSON.stringify(r,null,2)})
@@ -162,6 +165,8 @@ def _group_service(app: FastAPI, base_svc: Any, group_id: str) -> Any:
         AgentCapabilityCard(
             agent_id=a.agent_id, description=a.role_name,
             capabilities=tuple(a.capabilities), url=urls.get(a.agent_id, ""),
+            role_context=a.role_prompt.split("Load your assigned skills", 1)[0],
+            tools=tuple(a.mcp_tools or ()),
         )
         for a in group.agents if a.agent_id in urls
     ]
@@ -186,6 +191,14 @@ def _group_service(app: FastAPI, base_svc: Any, group_id: str) -> Any:
 
 def create_app(service: Any = None) -> FastAPI:
     app = FastAPI(title="Agent Coordinator — Phase 3")
+    try:
+        from demo_results.scenario_1.web import router as meeting_room_demo_router
+    except ImportError:
+        # The meeting-room demo backend was rebuilt from runtime snapshots and may
+        # be absent in a fresh checkout; the core dashboard must still start.
+        meeting_room_demo_router = None
+    if meeting_room_demo_router is not None:
+        app.include_router(meeting_room_demo_router)
     app.state.service = service
     app.state.background_tasks = set()
     app.state.active_tasks = {}
@@ -292,6 +305,25 @@ def create_app(service: Any = None) -> FastAPI:
         snapshot = svc.status(workflow_id)
         if snapshot is None:
             return JSONResponse({"error": "unknown workflow"}, status_code=404)
+        workflow, workspace, _ = workflow_files(workflow_id)
+        if workflow is not None and workflow.status.value in {"completed", "partial", "failed"}:
+            from agent_ecosystem.orchestration.service import assess_core_delivery
+            attestation = None
+            database_path = svc.config.get("orchestration_database")
+            if database_path and re.fullmatch(r"wf_[0-9a-f]{32}", workflow_id):
+                record = (Path(database_path).parent
+                          / "delivery_attestations" / f"{workflow_id}.json")
+                if record.is_file() and not record.is_symlink() and record.stat().st_size <= 16384:
+                    try:
+                        attestation = json.loads(record.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        pass
+            snapshot["delivery_assessment"] = assess_core_delivery(
+                svc.store.list_nodes(workflow_id), workspace, workflow.final_result,
+                workflow.metadata.get("delivery_target"), user_goal=workflow.goal,
+                manual_attestation=attestation,
+            )
+            snapshot["original_workflow_status"] = workflow.status.value
         return snapshot
 
     @app.get("/workflows/{workflow_id}/result")
@@ -300,11 +332,155 @@ def create_app(service: Any = None) -> FastAPI:
         workflow = svc.store.get_workflow(workflow_id)
         if workflow is None:
             return JSONResponse({"error": "unknown workflow"}, status_code=404)
-        if workflow.status.value != "completed" or not workflow.final_result:
+        if workflow.status.value not in {"completed", "partial", "failed"} or not workflow.final_result:
             return JSONResponse(
                 {"status": workflow.status.value, "error": workflow.error}, status_code=409
             )
-        return {"status": "completed", "final_result": workflow.final_result}
+        return {"status": workflow.status.value, "final_result": workflow.final_result}
+
+    def workflow_files(workflow_id: str):
+        from agent_ecosystem.orchestration.service import _workspace_handoffs
+        from agent_ecosystem.orchestration.team_builder import ROOT
+        svc = get_service()
+        workflow = svc.store.get_workflow(workflow_id)
+        if workflow is None:
+            return None, None, []
+        group_id = workflow.metadata.get("group_id", "")
+        if not re.fullmatch(r"team-[0-9a-f]{32}", group_id):
+            return workflow, None, []
+        workspace = ROOT / "mcp_workspace" / "sandboxes" / group_id / "workspace"
+        if not workspace.is_dir():
+            return workflow, None, []
+        files = _workspace_handoffs(svc.store.list_nodes(workflow_id), workspace)
+        return workflow, workspace, [f for f in files if f["integrity"] == "verified"]
+
+    @app.get("/workflows/{workflow_id}/files")
+    async def list_workflow_files(workflow_id: str):
+        workflow, _, files = workflow_files(workflow_id)
+        if workflow is None:
+            return JSONResponse({"error": "unknown workflow"}, status_code=404)
+        return {"files": files}
+
+    @app.get("/workflows/{workflow_id}/files/{path:path}")
+    async def open_workflow_file(workflow_id: str, path: str, download: bool = False):
+        from agent_ecosystem.workspace import confined_path, file_reference
+        workflow, workspace, files = workflow_files(workflow_id)
+        if workflow is None or workspace is None:
+            return JSONResponse({"error": "unknown workflow workspace"}, status_code=404)
+        ref = next((f for f in files if f["path"] == path), None)
+        if ref is None:
+            return JSONResponse({"error": "file has no verified workflow write"}, status_code=404)
+        try:
+            current = file_reference(workspace, path)
+            if current["sha256"] != ref["sha256"]:
+                return JSONResponse({"error": "file version changed"}, status_code=409)
+            target = confined_path(workspace, path)
+        except (OSError, ValueError, RuntimeError):
+            return JSONResponse({"error": "file unavailable"}, status_code=404)
+        if download:
+            return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+        if target.suffix.lower() in {".md", ".py", ".txt", ".json", ".csv"}:
+            return PlainTextResponse(target.read_text(encoding="utf-8"))
+        if target.suffix.lower() in {".html", ".htm"}:
+            return HTMLResponse(target.read_text(encoding="utf-8"), headers={
+                "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; "
+                "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
+            })
+        if target.suffix.lower() == ".docx":
+            return FileResponse(target, filename=target.name,
+                                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        if target.suffix.lower() in {".png", ".jpg", ".jpeg", ".svg", ".pdf"}:
+            return FileResponse(target, headers={"Content-Security-Policy": "sandbox; default-src 'none'"})
+        return PlainTextResponse(target.read_text(encoding="utf-8", errors="replace"))
+
+    @app.get("/midtest/results")
+    async def midtest_results():
+        from agent_ecosystem.midtest_demo import all_cases
+        return [{k: v for k, v in case.items() if k not in {"nodes", "events", "timeline"}}
+                for case in all_cases() if case is not None]
+
+    @app.get("/midtest/results/{case_key}")
+    async def midtest_case(case_key: str):
+        from agent_ecosystem.midtest_demo import case_details
+        case = case_details(case_key)
+        return case if case is not None else JSONResponse({"error": "unknown case"}, status_code=404)
+
+    @app.get("/midtest/results/{case_key}/files/{path:path}")
+    async def midtest_file(case_key: str, path: str, download: bool = False):
+        from agent_ecosystem.midtest_demo import case_file
+        target = case_file(case_key, path)
+        if target is None:
+            return JSONResponse({"error": "file unavailable or changed"}, status_code=404)
+        if download:
+            return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+        if target.suffix.lower() == ".html":
+            return HTMLResponse(target.read_text(encoding="utf-8"), headers={
+                "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; "
+                "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
+            })
+        if target.suffix.lower() in {".png", ".jpg", ".jpeg", ".svg", ".pdf"}:
+            return FileResponse(target, headers={"Content-Security-Policy": "sandbox; default-src 'none'"})
+        return PlainTextResponse(target.read_text(encoding="utf-8", errors="replace"))
+
+    @app.get("/midtest/results/{case_key}/word/{name}")
+    async def midtest_word_file(case_key: str, name: str):
+        from agent_ecosystem.midtest_demo import case_word
+        target = case_word(case_key, name)
+        if target is None:
+            return JSONResponse({"error": "Word file unavailable or changed"}, status_code=404)
+        return FileResponse(target, filename=name,
+                            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+    @app.get("/midtest/repairs/1-2/files/{name}")
+    async def midtest_dashboard_repair(name: str, download: bool = False):
+        # A separately labelled, source-controlled repair. Historical HKGAI
+        # snapshots above remain byte-for-byte intact and retain their status.
+        allowed = {"booking_system.py", "dashboard.py", "test_dashboard.py",
+                   "test_booking_system.py"}
+        if name not in allowed:
+            return JSONResponse({"error": "unknown repair file"}, status_code=404)
+        target = Path(__file__).resolve().parents[2] / "demo_results" / "scenario_1" / name
+        if not target.is_file():
+            return JSONResponse({"error": "repair file unavailable"}, status_code=404)
+        if download:
+            return FileResponse(target, filename=name, media_type="application/octet-stream")
+        if name.endswith(".html"):
+            return HTMLResponse(target.read_text(encoding="utf-8"), headers={
+                "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; "
+                "script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+            })
+        return PlainTextResponse(target.read_text(encoding="utf-8"))
+
+    @app.get("/workflows/{workflow_id}/activity")
+    async def workflow_activity(workflow_id: str, limit: int = 300):
+        from agent_ecosystem.orchestration.team_builder import ROOT
+        svc = get_service()
+        workflow = svc.store.get_workflow(workflow_id)
+        if workflow is None:
+            return JSONResponse({"error": "unknown workflow"}, status_code=404)
+        group_id = workflow.metadata.get("group_id", "")
+        if not re.fullmatch(r"team-[0-9a-f]{32}", group_id):
+            return {"events": []}
+        db = ROOT / "mcp_workspace" / "sandboxes" / group_id / "agent_memory.sqlite"
+        if not db.is_file():
+            return {"events": []}
+        rows = []
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            for event_id, agent, task, kind, payload, timestamp in conn.execute(
+                "SELECT id, agent_id, task_id, event_type, payload_json, created_at "
+                "FROM task_events WHERE task_id LIKE ? ORDER BY id DESC LIMIT ?",
+                (workflow_id + ":%", max(1, min(limit, 500))),
+            ):
+                data = json.loads(payload or "{}")
+                if kind not in {"task_started", "task_completed", "tool_result", "llm_tool_requests",
+                                "tool_budget_exhausted", "no_progress_stop", "budget_extended"}:
+                    continue
+                ref = data.get("workspace_file") or {}
+                rows.append({"id": event_id, "time": timestamp, "agent": agent.rsplit(":", 1)[-1],
+                             "task": task, "type": kind, "tool": data.get("tool_id"),
+                             "tools": data.get("tools", []), "error": bool(data.get("is_error")),
+                             "file": ref.get("path"), "message": str(data.get("preview", ""))[:200] if data.get("is_error") else ""})
+        return {"events": list(reversed(rows))}
 
     @app.post("/workflows/{workflow_id}/cancel")
     async def cancel_workflow(workflow_id: str):
@@ -341,7 +517,7 @@ def create_app(service: Any = None) -> FastAPI:
         """(Re)start the scheduler loop for a non-terminal workflow if no live
         background task exists (covers coordinator restarts and HITL resumes)."""
         wf = svc.store.get_workflow(workflow_id)
-        if wf is None or wf.status.value in ("completed", "failed", "cancelled"):
+        if wf is None or wf.status.value in ("completed", "partial", "failed", "cancelled"):
             return
         existing = app.state.active_tasks.get(workflow_id)
         if existing is not None and not existing.done():
@@ -465,7 +641,7 @@ def create_app(service: Any = None) -> FastAPI:
     @app.post("/groups/provision")
     async def provision_team(body: TeamProvisionRequest):
         from agent_ecosystem.orchestration.team_builder import (
-            TeamSpec, agent_definitions, enforce_required_tools, runtime_dir,
+            TeamSpec, agent_definitions, resolve_profiles, runtime_dir,
             validate_policy,
         )
         if not body.confirmed:
@@ -479,7 +655,7 @@ def create_app(service: Any = None) -> FastAPI:
             proposal = json.loads(proposal_file.read_text())
             try:
                 spec = TeamSpec.model_validate(proposal["spec"])
-                enforce_required_tools(spec)
+                resolve_profiles(spec)
                 validate_policy(spec)
                 gs = group_manager()
                 if gs.get_group(body.group_id) is None:
@@ -577,7 +753,8 @@ def create_app(service: Any = None) -> FastAPI:
         return {
             "group_id": group.group_id, "group_name": group.group_name,
             "agents": [{"agent_id": a.agent_id, "role_name": a.role_name,
-                        "capabilities": a.capabilities, "port": a.port}
+                        "capabilities": a.capabilities, "skills": a.skills,
+                        "mcp_tools": a.mcp_tools, "port": a.port}
                        for a in group.agents],
             "agent_urls": urls,
             "workflow_ids": group.workflow_ids,
@@ -629,7 +806,7 @@ def create_app(service: Any = None) -> FastAPI:
 
     @app.get("/dashboard", response_class=HTMLResponse)
     async def dashboard():
-        return DASHBOARD_HTML
+        return (Path(__file__).with_name("dashboard.html")).read_text(encoding="utf-8")
 
     return app
 

@@ -1,0 +1,4 @@
+Create a team of exactly 2 agents:
+1. agent_id "dev", role_name "Developer", tool_profile "coding", capabilities ["file_editing", "sandbox_execution", "python_debugging"]: writes a small Python word-frequency CLI tool and a sample text file into the team workspace.
+2. agent_id "qa", role_name "QA Engineer", tool_profile "coding", capabilities ["sandbox_execution", "statistics"]: runs the tool in the Docker sandbox against the sample file and verifies the output.
+Keep the team minimal; assign evidence_synthesis to the QA engineer.

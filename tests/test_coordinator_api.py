@@ -2,6 +2,7 @@
 import asyncio
 
 import httpx
+import pytest
 
 from agent_ecosystem.coordinator import create_app
 from agent_ecosystem.orchestration.service import WorkflowService
@@ -122,3 +123,25 @@ async def test_cancel_endpoint_sets_flag(tmp_path):
         r = await client.post(f"/workflows/{wf.workflow_id}/cancel")
         assert r.status_code == 200 and r.json()["status"] == "cancel_requested"
         assert service.store.get_flag(wf.workflow_id, "cancel_requested") is True
+
+
+async def test_midtest_repair_is_separate_from_historical_status(tmp_path):
+    from agent_ecosystem.midtest_demo import case_details
+    if case_details("1-2") is None:
+        pytest.skip("historical Mid_Test repair artifacts are not part of this checkout")
+    app, _ = build_client(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://test") as client:
+        case = (await client.get("/midtest/results/1-2")).json()
+        assert case["status"] == "partial"
+        assert case["final_status"] == "completed"
+        assert case["repair"]["source"].startswith("/midtest/repairs/")
+        preview = await client.get(case["app"]["url"])
+        assert preview.status_code == 200
+        assert "Check available rooms" in preview.text
+        assert "zero bookings" in preview.text.lower()
+        assert (await client.get("/midtest/repairs/1-2/files/dashboard.py")).status_code == 200
+        assert (await client.get("/midtest/repairs/1-2/files/../../.env")).status_code == 404
+        word = await client.get("/midtest/results/2-1/word/s2t1_hkust_ai_news_report.docx")
+        assert word.status_code == 200
+        assert word.content.startswith(b"PK")

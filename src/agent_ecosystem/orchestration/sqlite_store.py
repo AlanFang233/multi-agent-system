@@ -275,11 +275,20 @@ class SQLiteWorkflowStore(WorkflowStore):
 
 
 def _row_to_workflow(row: sqlite3.Row) -> Workflow:
+    from .models import WorkflowMetrics
+    metrics_data = _safe_json(row["metrics_json"], None)
+    metrics = WorkflowMetrics()
+    if isinstance(metrics_data, dict) and metrics_data:
+        try:
+            metrics = WorkflowMetrics.model_validate(metrics_data)
+        except Exception:
+            pass  # schema drift: keep zero metrics rather than fail the read
     return Workflow(
         workflow_id=row["workflow_id"], goal=row["goal"],
         status=WorkflowStatus(row["status"]), final_result=row["final_result"],
         error=row["error"], created_at=row["created_at"],
-        finished_at=row["finished_at"], metadata=_safe_json(row["metadata_json"]))
+        finished_at=row["finished_at"], metadata=_safe_json(row["metadata_json"]),
+        metrics=metrics)
 
 
 def _row_to_node(row: sqlite3.Row) -> WorkflowNode:

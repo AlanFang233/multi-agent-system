@@ -1,23 +1,26 @@
-
 # config/memory.yaml
+# Lite-execution context budget (2026-11-24): the Mid_Test baseline carried up
+# to 128K chars per LLM request; HKGAI reasoning latency scales with prompt
+# size and single calls exceeded 240s, cascading whole workflows. These caps
+# keep a healthy call in the 10-60s range while tool results stay fully
+# persisted in SQLite (memory:read_result pages them back on demand).
 
 database: data/agent_memory.sqlite
 
 # 输入字符预算（不是 Token）
-max_input_chars: 128000
+max_input_chars: 56000
 
-# 约达到 75% 时压缩旧上下文
-compact_trigger_chars: 96000
+# 约达 2/3 时压缩旧上下文
+compact_trigger_chars: 40000
 
 # 保留最近 4 组工具交互
-keep_recent_groups: 10
+keep_recent_groups: 4
 
 # 压缩摘要最多 6000 字符
-summary_chars: 24000
+summary_chars: 6000
 
-# 每次工具结果最多预览 3000 字符
-max_tool_preview_chars: 8000
+# 每条工具结果最多预览 4000 字符（全文在 SQLite，可用 memory:read_result 分段读取）
+max_tool_preview_chars: 4000
 
 # 最多检索 4 条长期记忆
-memory_retrieval_limit: 10
-  
+memory_retrieval_limit: 4

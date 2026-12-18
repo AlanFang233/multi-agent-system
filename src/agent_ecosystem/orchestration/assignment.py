@@ -33,6 +33,8 @@ class AgentCapabilityCard:
     description: str
     capabilities: tuple[str, ...]
     url: str = ""
+    role_context: str = ""
+    tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -87,11 +89,17 @@ class CapabilityAssigner:
         out.sort(key=lambda c: (-c.score, len(c.card.capabilities), c.card.agent_id))
         return out
 
-    def assign(self, required_capabilities: list[str]) -> AssignmentCandidate:
+    def assign(self, required_capabilities: list[str], preferred_agent: str | None = None) -> AssignmentCandidate:
         """Require FULL coverage; refusing is better than mis-routing work."""
         if not self._agents:
             raise TaskAssignmentError("No worker agents are mounted; create and activate a group first")
-        best = self.candidates(required_capabilities)[0]
+        candidates = self.candidates(required_capabilities)
+        if preferred_agent:
+            preferred = next((c for c in candidates if c.card.agent_id == preferred_agent), None)
+            if not preferred or preferred.score < 1.0:
+                raise TaskAssignmentError(f"Preferred agent {preferred_agent!r} cannot cover this task")
+            return preferred
+        best = candidates[0]
         if best.score < 1.0:
             required = {normalize_capability(c) for c in required_capabilities}
             catalog = ", ".join(f"{c.agent_id}={list(c.capabilities)}" for c in self._agents)

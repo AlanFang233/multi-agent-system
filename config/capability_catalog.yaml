@@ -3,6 +3,7 @@ capabilities:
   - web_search
   - evidence_synthesis
   - documentation_research
+  - writing
   - git_audit
   - python_debugging
   - sandbox_execution
@@ -17,12 +18,13 @@ capabilities:
 # real tool access can therefore never drift. validate_policy rejects a
 # capability/profile pair whose required tools the profile cannot provide.
 required_tools:
-  web_search: [free_search:search, free_search:research, free_search:fetch]
+  web_search: [free_search:search, free_search:research, free_search:fetch, artifacts:save]
   documentation_research: [fetch:fetch, filesystem:read_text_file, filesystem:list_directory]
-  evidence_synthesis: [filesystem:read_text_file, filesystem:list_directory, filesystem:read_multiple_files]
+  evidence_synthesis: [filesystem:read_text_file, filesystem:read_multiple_files]
+  writing: [artifacts:save, artifacts:read_workspace]
   git_audit: [git:git_status, git:git_log, git:git_diff]
   python_debugging: [sandbox:create, sandbox:run_python, filesystem_code:read_text_file, filesystem_code:list_directory]
-  sandbox_execution: [sandbox:create, sandbox:run_python]
+  sandbox_execution: [sandbox:create, sandbox:run_python, sandbox:run_pytest, artifacts:read_workspace]
   file_editing: [filesystem_code:write_file, filesystem_code:edit_file, filesystem_code:list_directory, filesystem_code:read_text_file]
   statistics: [calculator:add, filesystem:read_text_file]
   loss_metrics: [calculator:add]

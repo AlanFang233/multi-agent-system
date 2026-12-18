@@ -1,0 +1,14 @@
+{
+  "1-1": {"title": "Meeting Room Booking System", "snapshot": "attempt_11/scenario_1/task1",
+          "app": {"label": "Open Meeting Room Booking System", "url": "/midtest/demo/meeting-room"}},
+  "1-2": {"title": "Room Usage Dashboard", "snapshot": "attempt_09/scenario_1/task2",
+          "app": {"label": "Open Room Usage Dashboard", "url": "/midtest/demo/meeting-room#dashboard"},
+          "repair": {"label": "Validated booking and dashboard implementation · 23 tests passed",
+                     "preview": "/midtest/demo/meeting-room#dashboard",
+                     "source": "/midtest/repairs/1-2/files/dashboard.py",
+                     "companion": "/midtest/repairs/1-2/files/booking_system.py"}},
+  "2-1": {"title": "HKUST AI News Report", "snapshot": "attempt_10/scenario_2/task1"},
+  "2-2": {"title": "AI-Writing Detector Fact-Check", "snapshot": "attempt_10/scenario_2/task2"},
+  "3-1": {"title": "Investment Proposal", "snapshot": "attempt_09/scenario_3/task1"},
+  "3-2": {"title": "Semiconductor HTML Slides", "snapshot": "attempt_08/scenario_3/task2"}
+}

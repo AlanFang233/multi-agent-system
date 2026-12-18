@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import Any
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import uuid
 
 from mcp.server import MCPServer
+
+from agent_ecosystem.workspace import WorkspaceInputError, confined_path, group_path
 
 mcp = MCPServer("Coding Docker Sandbox")
 
@@ -35,62 +38,80 @@ def _root() -> Path:
         path = Path(configured)
         base = PROJECT_ROOT / "mcp_workspace" / "sandboxes"
         if not path.is_absolute() or path.resolve() != path:
-            raise ValueError("Group sandbox root must be absolute and not symlinked")
-        if not path.is_relative_to(base) or path == base:
-            raise ValueError("Group sandbox root must be inside sandboxes")
+            raise WorkspaceInputError("Group sandbox root must be absolute and not symlinked")
+        if path.name != "workspace" or path.parent.parent != base:
+            raise WorkspaceInputError("Group sandbox root must be inside sandboxes")
         path.mkdir(parents=True, exist_ok=True)
         return path
     workspace = PROJECT_ROOT / "mcp_workspace"
     if workspace.is_symlink() or WORKSPACE_ROOT.is_symlink():
-        raise ValueError("Workspace roots must not be symlinks")
+        raise WorkspaceInputError("Workspace roots must not be symlinks")
     workspace.mkdir(parents=True, exist_ok=True)
     WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
     root = WORKSPACE_ROOT.resolve(strict=True)
     if root.parent != workspace.resolve(strict=True):
-        raise ValueError("Sandbox root escapes mcp_workspace")
+        raise WorkspaceInputError("Sandbox root escapes mcp_workspace")
     return root
 
 
 def _sandbox_dir(sandbox_id: str) -> Path:
     if not SANDBOX_ID_RE.fullmatch(sandbox_id):
-        raise ValueError("sandbox_id must be a 32-character ID from sandbox:create")
+        raise WorkspaceInputError("sandbox_id must be a 32-character ID from sandbox:create")
     base = _root()
     candidate = base / sandbox_id
     if candidate.is_symlink() or not candidate.is_dir():
-        raise ValueError("Sandbox does not exist or is a symlink")
+        raise WorkspaceInputError("Sandbox does not exist or is a symlink")
     resolved = candidate.resolve(strict=True)
     if resolved.parent != base:
-        raise ValueError("Sandbox escapes permitted root")
+        raise WorkspaceInputError("Sandbox escapes permitted root")
     return resolved
+
+
+def _shared_root() -> Path | None:
+    """Reuse exactly the configured group root for read-only sharing."""
+    return _root() if os.environ.get("MAS_SANDBOX_ROOT") else None
 
 
 def _resolve_target(workdir: Path, path: str, *, allow_directory: bool = False) -> str:
     """Validate a file/directory and return its unambiguous absolute container path."""
     if not isinstance(path, str) or not path or "\\" in path or "\x00" in path:
-        raise ValueError("Invalid relative path")
-    rel = PurePosixPath(path)
-    if rel.is_absolute() or any(part == ".." for part in rel.parts):
-        raise ValueError("Absolute paths and traversal are forbidden")
-    target = workdir / rel.as_posix()
-    if target.is_symlink():
-        raise ValueError("Symlinks are not allowed")
-    try:
-        resolved = target.resolve(strict=True)
-    except FileNotFoundError as exc:
-        raise ValueError("Requested path does not exist") from exc
-    if not resolved.is_relative_to(workdir):
-        raise ValueError("Requested path escapes the sandbox")
+        raise WorkspaceInputError("Invalid relative path")
+    root, mount = workdir, "/work"
+    shared = _shared_root()
+    if shared is not None and (path == "/workspace" or path.startswith("/workspace/")
+                               or Path(path).is_relative_to(shared)):
+        root, mount = shared, "/workspace"
+        resolved = group_path(shared, path)
+    elif PurePosixPath(path).is_absolute():
+        raise WorkspaceInputError("Use a sandbox-relative path or /workspace/<group-relative path>")
+    else:
+        resolved = confined_path(root, path)
+        # A planned workspace-relative artifact may be shared, even if absent from /work.
+        if shared is not None and not resolved.exists():
+            root, mount = shared, "/workspace"
+            resolved = group_path(shared, path)
     if resolved.is_file():
         if resolved.suffix != ".py":
-            raise ValueError("Only Python .py files may be executed")
+            raise WorkspaceInputError("Only Python .py files may be executed")
     elif not (allow_directory and resolved.is_dir()):
-        raise ValueError("Target must be a Python file" + (" or directory" if allow_directory else ""))
-    return "/work/" + resolved.relative_to(workdir).as_posix()
+        raise WorkspaceInputError(
+            "Target does not exist. Pass an exact .py path"
+            + (" or test directory" if allow_directory else "")
+            + " without pytest flags or command text. For a shared file use /workspace/<path>."
+        )
+    return mount + "/" + resolved.relative_to(root).as_posix()
 
 
 def _docker_args(name: str, workdir: Path, program: list[str]) -> list[str]:
-    """Construct a fixed, non-agent-configurable Docker invocation."""
-    return [
+    """Construct a fixed, non-agent-configurable Docker invocation.
+
+    The sandbox directory is mounted read-only at /work (as before). When a
+    group shared root is configured, it is additionally mounted READ-ONLY at
+    /workspace so every agent container in the group can read (and execute)
+    the files its teammates published — without any write path between
+    sandboxes and without crossing group boundaries.
+    """
+    args = [
         "docker", "run", "--rm", "--pull=never", "--name", name,
         "--network", "none", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges=true", "--pids-limit", "64",
@@ -100,8 +121,15 @@ def _docker_args(name: str, workdir: Path, program: list[str]) -> list[str]:
         "--workdir", "/work", "-e", "HOME=/tmp",
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-        DOCKER_IMAGE, *program,
     ]
+    shared = _shared_root()
+    if shared is not None:
+        args += [
+            "--mount", f"type=bind,src={shared},dst=/workspace,readonly",
+            "-e", "MAS_SHARED_WORKSPACE=/workspace", "-e", "PYTHONPATH=/workspace",
+        ]
+    args += [DOCKER_IMAGE, *program]
+    return args
 
 
 async def _limited_read(stream: asyncio.StreamReader) -> tuple[str, bool]:
@@ -134,9 +162,9 @@ async def _force_remove(name: str) -> None:
         pass
 
 
-async def _execute_docker(workdir: Path, program: list[str], timeout_seconds: int) -> dict:
+async def _execute_docker(workdir: Path, program: list[str], timeout_seconds: int) -> dict[str, Any]:
     if not isinstance(timeout_seconds, int) or timeout_seconds < 1:
-        raise ValueError(
+        raise WorkspaceInputError(
             f"timeout_seconds must be a positive integer (got {timeout_seconds!r})")
     clamped_from = None
     if timeout_seconds > MAX_SECONDS:
@@ -194,40 +222,70 @@ async def _execute_docker(workdir: Path, program: list[str], timeout_seconds: in
     return result
 
 
-@mcp.tool()
-def create() -> dict:
+@mcp.tool(structured_output=True)
+def create() -> dict[str, Any]:
     """Create an isolated task workspace under mcp_workspace/sandboxes/."""
     base = _root()
     sandbox_id = uuid.uuid4().hex
     workdir = base / sandbox_id
     workdir.mkdir(mode=0o755, exist_ok=False)
+    shared = _shared_root()
     return {
         "sandbox_id": sandbox_id,
         "workspace": str(workdir),
-        "instructions": "Use filesystem_code:write_file to create .py files in this workspace.",
+        "instructions": (
+            "Use filesystem_code:write_file with the workspace path for persistent files. "
+            + ("The group workspace is mounted read-only at /workspace in Docker. "
+               "Pass /workspace/<workspace-relative-path> to run_python or run_pytest "
+               "to execute teammate code and tests. Share the relative path in your handoff."
+               if shared else "")
+        ),
+        "shared_workspace_mount": "/workspace" if shared else None,
     }
 
 
-@mcp.tool()
-async def run_python(sandbox_id: str, script: str = "main.py", timeout_seconds: int = 30) -> dict:
-    """Run one existing Python file in a network-disabled, read-only Docker sandbox."""
+@mcp.tool(structured_output=True)
+async def run_python(sandbox_id: str, script: str = "main.py", timeout_seconds: int = 30,
+                     arguments: list[str] | None = None) -> dict[str, Any]:
+    """Run one existing Python file in a network-disabled, read-only Docker sandbox.
+
+    The group's shared workspace (all teammate sandboxes + artifacts/) is
+    mounted read-only at /workspace, so QA/verification agents can execute and
+    import code written by other agents without any file copying. Supply CLI
+    flags in ``arguments`` (for example ``["--data-file", "/tmp/data.json"]``),
+    never inside ``script``. Runtime output belongs in /tmp, not /workspace."""
     workdir = _sandbox_dir(sandbox_id)
     target = _resolve_target(workdir, script)
-    outcome = await _execute_docker(workdir, ["python", "-B", target], timeout_seconds)
-    return {"sandbox_id": sandbox_id, "script": script, **outcome}
+    arguments = arguments or []
+    if not isinstance(arguments, list) or len(arguments) > 16 or any(
+        not isinstance(arg, str) or len(arg) > 200 or any(c in arg for c in "\x00\r\n")
+        for arg in arguments
+    ):
+        raise WorkspaceInputError("arguments must be at most 16 short CLI strings")
+    outcome = await _execute_docker(workdir, ["python", "-B", target, *arguments], timeout_seconds)
+    return {"sandbox_id": sandbox_id, "script": script, "arguments": arguments, **outcome}
 
 
-@mcp.tool()
-async def run_pytest(sandbox_id: str, target: str = ".", timeout_seconds: int = 60) -> dict:
-    """Run pytest inside one sandbox, without network or writes to the workspace."""
+@mcp.tool(structured_output=True)
+async def run_pytest(sandbox_id: str, target: str = ".", timeout_seconds: int = 60) -> dict[str, Any]:
+    """Run pytest inside one sandbox, without network or writes to the workspace.
+
+    Teammate code and published artifacts are readable (read-only) under
+    /workspace. Set target to a file or directory only, without command or flags.
+    This tool selects its own fixed safe pytest options."""
     workdir = _sandbox_dir(sandbox_id)
+    # Models sometimes append a display flag to a path. Discard this fixed
+    # set of presentation flags; never forward an agent-supplied pytest option.
+    filename, separator, suffix = target.strip().rpartition(" ")
+    if separator and filename and suffix in {"-q", "-qq", "-v", "-vv"}:
+        target = filename.rstrip()
     checked = _resolve_target(workdir, target, allow_directory=True)
     program = [
         "python", "-B", "-m", "pytest", "-q", "--maxfail=1", "--tb=short",
         "-p", "no:cacheprovider", "--basetemp=/tmp/pytest", checked,
     ]
     outcome = await _execute_docker(workdir, program, timeout_seconds)
-    return {"sandbox_id": sandbox_id, "target": target, **outcome}
+    return {"sandbox_id": sandbox_id, "target": checked, **outcome}
 
 
 if __name__ == "__main__":

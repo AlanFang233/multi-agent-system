@@ -4,20 +4,55 @@
 
 # Planner / plan validation
 coordinator_only: true     # no research/coding/analysis mounted; workers come from Groups
-max_subtasks: 8            # LLM plan size cap (validate_plan)
+max_subtasks: 6            # lite execution: fewer, larger subtasks beat long serial chains (baseline 7-node DAG ran ~1h)
 max_nodes: 12              # materialized nodes incl. governance synthesis
-max_depth: 8               # longest dependency chain allowed (raised 6->8 for real-LLM Mid_Test: repaired plans split into deeper serial chains; still bounded)
+max_depth: 5               # lite execution: shallow DAG; deep serial chains were a baseline time sink
 planner_output_mode: auto  # auto | function | json | text
 structured_output_repairs: 2  # bounded plan repairs (raised 1->2 for real LLM: capability-split and depth feedback may each need one round)
 
 # Scheduler
 max_concurrency: 3         # parallel A2A node executions
 node_timeout_seconds: 900  # per-dispatch wall clock (raised 300->900 for real-LLM Mid_Test: one HKGAI node segment measured up to 282s with multi-round tool loops; mock runs unaffected)
-deadline_seconds: 5400     # whole-workflow wall clock (raised 900->5400 for real-LLM Mid_Test incl. HITL waits)
+deadline_seconds: 3600     # whole-workflow wall clock (lite execution: auto-approvals remove most HITL waits)
 max_node_retries: 1        # same agent, SAME task_id (idempotent re-dispatch)
 max_reassignments: 1       # switch to another fully-capable agent
-max_a2a_calls: 120         # total dispatch budget per workflow (raised 24->40->120 for real-LLM Mid_Test: every HITL approval consumes one resume dispatch; Task 2 attempt-2 exhausted 40)
-node_tool_budget: 12       # per-node tool/round budget passed to agents
+max_a2a_calls: 64          # lite execution: auto-approvals make resume dispatches rare; 64 is generous
+node_tool_budget: 12       # fallback per-node round budget when a kind is unmapped
+
+# Final Fix P0: tiered per-kind round budgets (forensics of the 6-task
+# acceptance run: implementation 3/4 and verification 3/4 exhausted a flat 12,
+# writing/production/deliverable kinds never exceeded 10 rounds).
+node_budgets:
+  implementation: 16
+  build: 16
+  verification: 14
+  research: 8
+  deep_research: 12
+  analysis: 10
+  documentation: 14
+  writing: 14
+  authoring: 14
+  production: 12
+  deliverable: 12
+  design: 8
+  release: 14
+  synthesis: 10
+node_budget_extensions:   # ONE bounded extension, granted only if the node
+  implementation: 4       # was still making real progress when budget ended
+  build: 4
+  research: 0
+  deep_research: 2
+  writing: 4
+  documentation: 4
+  authoring: 4
+  release: 2
+  verification: 2
+  analysis: 2
+  synthesis: 2
+  default: 2
+synthesis_budget_per_dependency: 2
+synthesis_budget_cap: 16
+max_node_rounds_cap: 20
 
 # Governance node
 synthesis_enabled: true

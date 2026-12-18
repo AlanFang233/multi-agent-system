@@ -93,12 +93,25 @@ def _workflow_context(raw_metadata: dict) -> dict:
     parent = meta.get("parent_task_id")
     if isinstance(parent, str) and parent:
         out["parent_task_id"] = parent
+    if meta.get("summary_only") is True:
+        out["summary_only"] = True
+    delivery = meta.get("delivery")
+    if isinstance(delivery, dict):
+        files = delivery.get("files")
+        if isinstance(files, list):
+            out["required_files"] = tuple(p for p in files[:24] if isinstance(p, str) and len(p) <= 240)
+        if isinstance(delivery.get("kind"), str):
+            out["node_kind"] = delivery["kind"]
     budget = meta.get("budget")
     if isinstance(budget, dict):
         max_tools = budget.get("max_tool_calls")
         if isinstance(max_tools, (int, float)) and not isinstance(max_tools, bool):
             if max_tools == int(max_tools) and max_tools > 0:
                 out["max_tool_calls"] = int(max_tools)
+        ext = budget.get("extension_rounds")
+        if isinstance(ext, (int, float)) and not isinstance(ext, bool):
+            if ext == int(ext) and 0 <= int(ext) <= 8:
+                out["extension_rounds"] = int(ext)
     # Phase 3: HITL approval token injection
     tokens = meta.get("approval_tokens")
     if isinstance(tokens, list) and tokens:
@@ -166,6 +179,7 @@ class RoleExecutor(AgentExecutor):
         wf_task_id = wf_context.get("task_id")
         wf_parent = wf_context.get("parent_task_id")
         wf_max_tools = wf_context.get("max_tool_calls")
+        wf_extension_rounds = wf_context.get("extension_rounds")
         wf_approval_id = wf_context.get("approval_id")
         wf_clarification_answer = wf_context.get("clarification_answer")
         if wf_task_id:
@@ -194,6 +208,10 @@ class RoleExecutor(AgentExecutor):
                                     task_id=wf_task_id,
                                     parent_task_id=wf_parent,
                                     max_tool_calls=wf_max_tools,
+                                    extension_rounds=wf_extension_rounds,
+                                    summary_only=wf_context.get("summary_only", False),
+                                    required_files=wf_context.get("required_files", ()),
+                                    node_kind=wf_context.get("node_kind", ""),
                                     approval_id=wf_approval_id,
                                     clarification_answer=wf_clarification_answer,
                                     system_prompt_override=self.role_prompt_override,

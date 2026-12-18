@@ -21,12 +21,17 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--state", type=Path, default=ROOT / "data" / "demo_web")
     args = parser.parse_args()
-    for line in (ROOT / ".env.hkgai.bak").read_text(encoding="utf-8").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"}:
-            os.environ[key] = value.strip()
-    if not os.environ.get("OPENAI_API_KEY") or not os.environ.get("OPENAI_BASE_URL", "").startswith("https://api1.hkgai.net/"):
-        raise SystemExit("Real HKGAI credentials or endpoint unavailable")
+    for env_file in (ROOT / ".env.hkgai.bak", ROOT / ".env"):
+        if not env_file.is_file():
+            continue
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if sep and key in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"} and value.strip():
+                os.environ[key] = value.strip()
+        break
+    if not os.environ.get("OPENAI_API_KEY") or not os.environ.get("OPENAI_BASE_URL"):
+        raise SystemExit("Set OPENAI_API_KEY / OPENAI_BASE_URL in .env.hkgai.bak or .env")
     os.environ["MAS_COORDINATOR_ONLY"] = "1"
     state = args.state.resolve()
     state.mkdir(parents=True, exist_ok=True)

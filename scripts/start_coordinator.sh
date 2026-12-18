@@ -15,8 +15,12 @@ for arg in "$@"; do
 done
 export MAS_COORDINATOR_ONLY=$((1 - LEGACY))
 PYTHON="$ROOT/.venv/bin/python"
+[[ -x "$PYTHON" ]] || PYTHON="$ROOT/.venv/Scripts/python.exe"
 if [[ ! -x "$PYTHON" ]]; then
-  echo "Missing .venv; run uv sync first." >&2
+  PYTHON="$(command -v python3 || command -v python || true)"
+fi
+if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
+  echo "Missing Python environment; run uv sync first." >&2
   exit 1
 fi
 mkdir -p logs data mcp_workspace/sandboxes

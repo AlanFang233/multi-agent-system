@@ -535,7 +535,13 @@ async def run_tool_loop_with_memory(
                 "filesystem_code:write_file", "filesystem_code:edit_file",
                 "artifacts:save", "artifacts:save_from_sandbox",
             } and not arguments.get("dryRun"):
-                path = details.get("path") if tool_id.startswith("artifacts:") else arguments.get("path")
+                if tool_id.startswith("artifacts:"):
+                    # Build a workspace-relative POSIX path; details["path"] is a
+                    # host path that Windows' confined_path would reject.
+                    name = str(arguments.get("name", "")).removeprefix("artifacts/")
+                    path = "artifacts/" + name
+                else:
+                    path = arguments.get("path")
                 try:
                     audit["workspace_file"] = file_reference(workspace_root, path or "")
                     expected = details.get("sha256")

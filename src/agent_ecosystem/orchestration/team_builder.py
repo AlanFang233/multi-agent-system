@@ -306,6 +306,7 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
     mcp = yaml.safe_load((root / "config/mcp_registry.yaml").read_text())
     base_agents = yaml.safe_load((root / "config/agent_registry.yaml").read_text())
     permissions, registry, assigned = {}, {}, {}
+    role_dirs: dict[str, str] = {}
     skills_root = path / "skills"
     skills_root.mkdir(exist_ok=True)
     work_root = path / "workspace"
@@ -330,9 +331,13 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
         registry[ns] = {"url": f"http://127.0.0.1:{base_port+i}",
                         "description": agent.role_name, "capabilities": agent.capabilities}
         assigned[ns] = []
+        # ':' is valid in Linux filenames but not on Windows; map the namespace
+        # to a portable folder name and tell AgentSkillRegistry about it.
+        folder_name = ns.replace(":", "__")
+        role_dirs[ns] = folder_name
         for item in agent.skills:
             skill = SkillSpec.model_validate(item)
-            folder = skills_root / ns / skill.name
+            folder = skills_root / folder_name / skill.name
             folder.mkdir(parents=True, exist_ok=True)
             metadata = yaml.safe_dump({"name": skill.name, "description": skill.description},
                                       allow_unicode=True)
@@ -345,7 +350,8 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
             "permissions": permissions,
         },
         "agent_registry.yaml": {"agents": registry, "policy": base_agents.get("policy", {})},
-        "agent_skills.yaml": {"root": str(skills_root), "agents": assigned},
+        "agent_skills.yaml": {"root": str(skills_root), "role_directories": role_dirs,
+                              "agents": assigned},
     }
     memory_source = root / "config/memory.yaml"
     memory = yaml.safe_load(memory_source.read_text()) if memory_source.exists() else {}

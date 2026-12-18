@@ -1112,9 +1112,10 @@ class WorkflowService:
         by_id = {n.node_id: n for n in self.store.list_nodes(workflow.workflow_id)}
         pairs: list[tuple[str, str]] = []
         summaries: list[str] = []
+        dependencies: list[WorkflowNode] = []
         for dep_id in node.dependencies:
             dep = by_id.get(dep_id)
-            if dep is None or dep.status != NodeStatus.COMPLETED:
+            if dep is None or dep.status not in (NodeStatus.COMPLETED, NodeStatus.PARTIAL):
                 continue
             dependencies.append(dep)
             pairs.append((dep.plan_key or dep.node_id[:12], dep.result or ""))

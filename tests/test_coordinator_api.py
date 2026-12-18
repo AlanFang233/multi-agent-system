@@ -2,6 +2,7 @@
 import asyncio
 
 import httpx
+import pytest
 
 from agent_ecosystem.coordinator import create_app
 from agent_ecosystem.orchestration.service import WorkflowService
@@ -125,6 +126,9 @@ async def test_cancel_endpoint_sets_flag(tmp_path):
 
 
 async def test_midtest_repair_is_separate_from_historical_status(tmp_path):
+    from agent_ecosystem.midtest_demo import case_details
+    if case_details("1-2") is None:
+        pytest.skip("historical Mid_Test repair artifacts are not part of this checkout")
     app, _ = build_client(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://test") as client:

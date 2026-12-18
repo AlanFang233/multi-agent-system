@@ -279,11 +279,14 @@ def test_capability_profile_mismatch_raises(root):
 async def test_demo_plans_real_teacher_and_unknown_role_teams(root, case):
     evidence = teams.ROOT / "artifacts"
     if isinstance(case, int):
-        prompt_file = next((evidence / "mid_test_local/teacher_source").glob(
+        prompt_files = list((evidence / "mid_test_local/teacher_source").glob(
             f"scenario_{case}*/01_role_initialization.md"))
-        prompt = prompt_file.read_text()
-        spec = json.loads((evidence / "midtest_lightweight_final" / f"scenario_{case}"
-                           / "group_proposal.json").read_text())["spec"]
+        spec_file = (evidence / "midtest_lightweight_final" / f"scenario_{case}"
+                     / "group_proposal.json")
+        if not prompt_files or not spec_file.is_file():
+            pytest.skip("teacher acceptance evidence is not part of this checkout")
+        prompt = prompt_files[0].read_text()
+        spec = json.loads(spec_file.read_text())["spec"]
         if case == 3:
             first = spec["agents"][0]
             first.update(tool_profile="analysis",

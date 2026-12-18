@@ -8,10 +8,62 @@ Tables added: ``groups``, ``group_agents``
 """
 from __future__ import annotations
 
-import json, os, signal, sqlite3, subprocess, time
+import json, os, signal, sqlite3, subprocess, sys, time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def _venv_python(repo_root: Path) -> str:
+    for candidate in (repo_root / ".venv" / "bin" / "python",
+                      repo_root / ".venv" / "Scripts" / "python.exe"):
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _port_open(port: int) -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _proc_matches_group(pid: int, group_id: str) -> bool:
+    """Verify a persisted PID belongs to this group; /proc is Linux-only."""
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.is_file():
+        try:
+            command = cmdline.read_bytes().split(b"\0")
+            marker = command.index(b"--group-id")
+            return command[marker + 1].decode() == group_id
+        except (OSError, ValueError, IndexError, UnicodeDecodeError):
+            return False
+    return os.name == "nt" and _pid_alive(pid)
 
 
 @dataclass
@@ -166,7 +218,7 @@ class GroupService:
         import socket
 
         repo_root = Path(__file__).resolve().parents[3]
-        venv_python = str(repo_root / ".venv" / "bin" / "python")
+        venv_python = _venv_python(repo_root)
         if not agents or len(agents) > 8:
             raise ValueError("A group must contain 1-8 agents")
         # Check the entire block; counting active groups alone can reuse occupied ports.
@@ -265,12 +317,9 @@ class GroupService:
             ).fetchall()
             for r in rows:
                 try:
-                    if r["pid"] > 0:
-                        command = Path(f"/proc/{r['pid']}/cmdline").read_bytes().split(b"\0")
-                        marker = command.index(b"--group-id")
-                        if command[marker + 1].decode() == group_id:
-                            os.kill(r["pid"], signal.SIGTERM)
-                except (OSError, ValueError, IndexError):
+                    if r["pid"] > 0 and _proc_matches_group(r["pid"], group_id):
+                        os.kill(r["pid"], signal.SIGTERM)
+                except OSError:
                     pass
             conn.execute(
                 "DELETE FROM group_agents WHERE group_id=?", (group_id,)
@@ -285,13 +334,8 @@ class GroupService:
             ).fetchall()
         urls = {}
         for row in rows:
-            try:
-                command = Path(f"/proc/{row['pid']}/cmdline").read_bytes().split(b"\0")
-                marker = command.index(b"--group-id")
-                if command[marker + 1].decode() == group_id:
-                    urls[row["agent_id"]] = f"http://127.0.0.1:{row['port']}"
-            except (OSError, ValueError, IndexError):
-                pass
+            if _proc_matches_group(row["pid"], group_id) and _port_open(row["port"]):
+                urls[row["agent_id"]] = f"http://127.0.0.1:{row['port']}"
         return urls
 
 

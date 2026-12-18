@@ -15,6 +15,8 @@ authenticated identity provider.
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,10 +29,30 @@ from mcp.client.stdio import StdioServerParameters
 from agent_ecosystem.workspace import confined_path, group_path
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
 def _expand(value: Any) -> str:
     """Expand ``$VAR``/``${VAR}`` and ``~`` in stdio command/args so the registry
     config stays portable across machines instead of hardcoding one user's home."""
-    return os.path.expandvars(os.path.expanduser(str(value)))
+    s = str(value)
+    root = str(_repo_root())
+    for placeholder in ("$HOME/projects/multi-agent-system", "/home/alan/projects/multi-agent-system"):
+        s = s.replace(placeholder, root)
+    if s == "~":
+        s = str(Path.home())
+    elif s.startswith("~/") or s.startswith("~\\"):
+        s = str(Path.home() / s[2:])
+    if "$HOME" in s:
+        s = s.replace("$HOME", str(Path.home()))
+    s = os.path.expandvars(s)
+    # A registry copied from another checkout may point at its virtualenv
+    # interpreter; fall back to the interpreter running this process.
+    norm = s.replace("\\", "/")
+    if "/.venv/" in norm and norm.rsplit("/", 1)[-1] in {"python", "python.exe"} and not Path(s).exists():
+        return sys.executable
+    return s
 
 
 @dataclass(frozen=True)
@@ -60,10 +82,19 @@ class ToolRegistry:
             env = cfg.get("env")
             if server_id == "artifacts" and "MAS_AGENT_ID" in os.environ:
                 env = {**(env or {}), "MAS_AGENT_ID": os.environ["MAS_AGENT_ID"]}
+            command = _expand(cfg["command"])
+            args = [_expand(a) for a in cfg.get("args", [])]
+            if os.name == "nt" and command in {"/bin/bash", "bash", "sh"}:
+                # Scripts are POSIX bash; on Windows run them through Git Bash.
+                command = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
+                args = [Path(a).as_posix() if str(a).lower().endswith(".sh") else a for a in args]
+                if env:
+                    env = {k: (Path(v).as_posix() if isinstance(v, str) and len(v) > 2 and v[1] == ":" else v)
+                           for k, v in env.items()}
             return Client(
                 StdioServerParameters(
-                    command=_expand(cfg["command"]),
-                    args=[_expand(a) for a in cfg.get("args", [])],
+                    command=command,
+                    args=args,
                     env=env,
                 )
             )

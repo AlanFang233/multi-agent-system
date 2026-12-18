@@ -1,7 +1,14 @@
 """Thin Group Workspace MCP tools for publishing and reading text handoffs."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 import hashlib
 import json
 import os
@@ -44,7 +51,7 @@ def _validate_name(name: str) -> str:
 @contextmanager
 def _manifest(root: Path, *, write: bool = False):
     path = confined_path(root, "manifest.jsonl")
-    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags | (os.O_RDWR | os.O_CREAT | os.O_APPEND if write else os.O_RDONLY),
                      0o644)
@@ -56,9 +63,26 @@ def _manifest(root: Path, *, write: bool = False):
     with os.fdopen(fd, "a+" if write else "r", encoding="utf-8") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise WorkspaceInputError("Expected a regular artifact manifest")
-        fcntl.flock(stream, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        stream.seek(0)
-        yield stream
+        locked = None
+        if fcntl is not None:
+            fcntl.flock(stream, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+            locked = "fcntl"
+        elif msvcrt is not None:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            locked = "msvcrt"
+        try:
+            stream.seek(0)
+            yield stream
+        finally:
+            if locked == "fcntl":
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            elif locked == "msvcrt":
+                try:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def _entries(stream) -> dict[str, dict]:

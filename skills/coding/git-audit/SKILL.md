@@ -8,12 +8,11 @@ metadata:
 
 ## 环境
 
-Git 项目根目录：`/home/alan_fang/projects/multi-agent-system`。
-Filesystem MCP 根目录：`/home/alan_fang/projects/multi-agent-system/mcp_workspace`，并非 Git 根目录。
+Git 工具仅限在当前 Agent 被分配的隔离工作区 Git 仓库内执行，严禁访问或探测宿主机平台自身源码仓库。
 
 ## 工作流
 
-1. 优先调用 `git:git_status`，`repo_path` 必须使用绝对项目根目录，不用 `.` 代替。
+1. 优先调用 `git:git_status`，`repo_path` 使用当前已分配隔离工作区目录（或 `.`），禁止指向宿主机平台仓库。
 2. 如果可用，继续调用 `git:git_diff_unstaged` 和其他只读 Git 工具。
 3. 先报告分支、staged、unstaged、untracked；再报告最近提交、远程分支、冲突或未知项目。
 4. 如果 `No commits yet`，将最近提交列为“无历史”，而不是工具故障。

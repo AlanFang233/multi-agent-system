@@ -12,13 +12,25 @@ if [[ -s "$NVM_DIR/nvm.sh" ]]; then
 fi
 command -v npx >/dev/null 2>&1 || { echo "npx not found: install Node.js 24" >&2; exit 1; }
 
-if [[ -n "${MAS_FILESYSTEM_ROOT:-}" ]]; then
-  cd "$MAS_FILESYSTEM_ROOT"
-  exec npx -y @modelcontextprotocol/server-filesystem@2.3.0 \
-    --read-only --confine-roots "$MAS_FILESYSTEM_ROOT"
+PYTHON="$ROOT/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+  PYTHON="$(command -v python3 || command -v python)"
 fi
 
+if [[ -n "${MAS_FILESYSTEM_ROOT:-}" ]]; then
+  TARGET="$("$PYTHON" -m agent_ecosystem.mcp_isolation validate-fs "$MAS_FILESYSTEM_ROOT")"
+  cd "$TARGET"
+  exec npx -y @modelcontextprotocol/server-filesystem@2.3.0 \
+    --read-only --confine-roots "$TARGET"
+fi
+
+# Default read-only workspace excludes mcp_workspace/sandboxes/ (per-group
+# memory DBs, logs, manifests) and confines strictly to shared/.
+DEFAULT_ROOT="$ROOT/mcp_workspace/shared"
+mkdir -p "$DEFAULT_ROOT"
+cd "$DEFAULT_ROOT"
 exec npx -y \
   @modelcontextprotocol/server-filesystem@2.3.0 \
   --read-only \
-  "$ROOT/mcp_workspace"
+  --confine-roots \
+  "$DEFAULT_ROOT"

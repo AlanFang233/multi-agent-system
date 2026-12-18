@@ -39,10 +39,9 @@ servers:
     transport: stdio
     command: $HOME/projects/multi-agent-system/.venv/bin/python
     args:
-      - "-m"
-      - "mcp_server_git"
-      - "--repository"
-      - "$HOME/projects/multi-agent-system"
+      - -m
+      - agent_ecosystem.mcp_isolation
+      - run-git
 
   fetch:
     transport: stdio

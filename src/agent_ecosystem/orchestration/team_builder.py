@@ -1,6 +1,7 @@
 """Validated natural-language team proposals and sandbox runtime bundles."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sys
@@ -345,7 +346,7 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
             assigned[ns].append(skill.name)
     configs = {
         "mcp_registry.yaml": {
-            "servers": {key: value for key, value in mcp["servers"].items()
+            "servers": {key: copy.deepcopy(value) for key, value in mcp["servers"].items()
                         if any(t.startswith(key + ":") for ts in permissions.values() for t in ts)},
             "permissions": permissions,
         },
@@ -369,7 +370,10 @@ def write_bundle(group_id: str, agents: list[Any], base_port: int, root: Path = 
             cfg["env"] = {**cfg.get("env", {}), "MAS_FILESYSTEM_ROOT": str(work_root)}
     if "git" in configs["mcp_registry.yaml"]["servers"]:
         cfg = configs["mcp_registry.yaml"]["servers"]["git"]
-        cfg["args"] = [*cfg["args"][:-1], str(work_root)]
+        if "--repository" in cfg.get("args", []):
+            idx = cfg["args"].index("--repository")
+            if idx + 1 < len(cfg["args"]):
+                cfg["args"][idx + 1] = str(work_root)
         cfg["env"] = {**cfg.get("env", {}), "MAS_GROUP_GIT_ROOT": str(work_root)}
     if "sandbox" in configs["mcp_registry.yaml"]["servers"]:
         cfg = configs["mcp_registry.yaml"]["servers"]["sandbox"]
